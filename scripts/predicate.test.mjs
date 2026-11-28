@@ -321,6 +321,23 @@ test('mouse toolbar predicates receive the event appId after fetching missing se
   assert.equal(f.errors.length, 0);
 });
 
+test('mouse auto-copy uses the copy epoch from the gesture and skips rules for whitespace', async () => {
+  const shortcut = 'MouseClick+MouseMove';
+  for (const hasRules of [false, true]) {
+    const f = fixture([], async () => ' \t\n');
+    f.stores.copyOnSelect = { current: true, ready: Promise.resolve() };
+    if (hasRules) f.stores.shortcuts.current[shortcut] = { mode: 'toolbar', rules: [rule('any')] };
+    f.load('$lib/shortcut');
+    await f.listeners.get('shortcut')({ payload: { shortcut, selection: '', copyEpoch: 7 } });
+    assert.deepEqual(
+      f.calls.map(({ command }) => command),
+      ['get_selection']
+    );
+    assert.equal(f.calls[0].args.copyEpoch, 7);
+    assert.equal(f.errors.length, 0);
+  }
+});
+
 test('keyboard quiet predicates use the supplied appId and keep empty IDs usable', async () => {
   const f = fixture([
     predicate('source', 'return data.selection === "selected" && data.appId === "com.apple.TextEdit";'),

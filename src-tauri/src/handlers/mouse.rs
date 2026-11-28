@@ -1,14 +1,13 @@
 use crate::commands::{
-    get_clipboard_text, get_shortcut_context, send_copy_keys, set_clipboard_text,
-    ShortcutHandlerGuard,
+    get_shortcut_context, handle_manual_copy, send_copy_keys, CopyEpoch, ShortcutHandlerGuard,
 };
 use crate::error::AppError;
 use crate::input::lock_enigo;
 use crate::platform;
 use crate::{
-    APP_HANDLE, CLIPBOARD_RESTORE_INTERRUPTED, IBEAM_CURSOR, LONG_PRESS, LONG_PRESS_DURATION,
-    MOUSE_CLICK_EPOCH, SELECTION_TEXT_CACHE, SHORTCUT_PAUSED, SHORTCUT_SUSPEND,
-    SIMULATED_INPUT_MARKER, TOOLBAR_HIDE_ON_SCROLL, TOOLBAR_MENU_OPEN, TRIPLE_CLICK_REGISTERED,
+    is_triple_click_tracked, APP_HANDLE, COPY_ON_SELECT, IBEAM_CURSOR, LONG_PRESS,
+    LONG_PRESS_DURATION, MOUSE_CLICK_EPOCH, SHORTCUT_PAUSED, SHORTCUT_SUSPEND,
+    SIMULATED_INPUT_MARKER, TOOLBAR_HIDE_ON_SCROLL, TOOLBAR_MENU_OPEN,
 };
 use enigo::{Direction, Key as EnigoKey, Keyboard, Mouse};
 use log::debug;
@@ -108,14 +107,17 @@ const TRIPLE_CLICK_SHORTCUT: &str = "MouseClick+MouseClick+MouseClick";
 pub fn handle_mouse_event(event: Event) {
     // check if shortcut handling is suspended or paused
     if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0 || SHORTCUT_PAUSED.load(Ordering::Relaxed) {
-        if TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) {
+        if COPY_ON_SELECT.load(Ordering::Relaxed) {
+            detect_user_copy_operation(&event);
+        }
+        if is_triple_click_tracked() {
             cancel_pending_click(true);
         }
         return;
     }
-    detect_user_copy_operation(&event);
 
-    if TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) {
+    detect_user_copy_operation(&event);
+    if is_triple_click_tracked() {
         match event.event_type {
             EventType::KeyPress(_) | EventType::Wheel { .. } => cancel_pending_click(true),
             EventType::ButtonPress(button) if button != Button::Left => {
@@ -166,7 +168,7 @@ pub fn handle_mouse_event(event: Event) {
     }
 }
 
-/// Detect user copy operation while shortcut handling is active.
+/// Observe manual copies, ignoring all input injected by TextGO.
 fn detect_user_copy_operation(event: &Event) {
     // Our copy events can arrive after the selection's suspension guard has been dropped.
     if event.extra_data as u64 == u64::from(SIMULATED_INPUT_MARKER) {
@@ -178,35 +180,7 @@ fn detect_user_copy_operation(event: &Event) {
             update_copy_modifier_state(key, true);
 
             if matches!(key, Key::KeyC) && COPY_MODIFIER_PRESSED.get() {
-                CLIPBOARD_RESTORE_INTERRUPTED.store(true, Ordering::Relaxed);
-                debug!("Copy shortcut detected, marking clipboard restore as interrupted");
-
-                let cached_text = SELECTION_TEXT_CACHE.lock().ok().and_then(|cache| {
-                    cache.as_ref().and_then(|(text, cached_at)| {
-                        if cached_at.elapsed() < Duration::from_secs(1) {
-                            Some(text.clone())
-                        } else {
-                            None
-                        }
-                    })
-                });
-                if let Some(cached_text) = cached_text {
-                    tauri::async_runtime::spawn(async move {
-                        // wait briefly for OS to finish processing the copy shortcut
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        // check if clipboard content matches cached selection
-                        if let Ok(current) = get_clipboard_text() {
-                            if current.trim() != cached_text.trim() {
-                                // clipboard was overwritten by restore before interrupt fired
-                                // compensate by writing the cached selection back
-                                debug!(
-                                    "Copy shortcut compensation: restoring cached selection to clipboard"
-                                );
-                                let _ = set_clipboard_text(cached_text);
-                            }
-                        }
-                    });
-                }
+                handle_manual_copy();
             }
         }
         EventType::KeyRelease(key) => {
@@ -296,8 +270,8 @@ fn handle_mouse_release() -> Result<(), AppError> {
     // reset drag start position
     DRAG_START_POS.set(None);
 
-    let triple_click_registered = TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed);
-    if triple_click_registered
+    let triple_click_tracked = is_triple_click_tracked();
+    if triple_click_tracked
         && (LONG_PRESS_TRIGGERED.load(Ordering::Relaxed)
             || IS_DRAGGING.get()
             || SHIFT_PRESSED.get())
@@ -342,19 +316,14 @@ fn handle_mouse_release() -> Result<(), AppError> {
         return Ok(());
     }
 
-    // delay double click only if triple click is registered
+    // Resolve double versus triple click before reading the selection or simulating copy.
     let pos = mouse_pos()?;
-    let (count, epoch) = record_click(
-        Instant::now(),
-        pos,
-        is_valid_cursor,
-        triple_click_registered,
-    );
+    let (count, epoch) = record_click(Instant::now(), pos, is_valid_cursor, triple_click_tracked);
     match count {
-        2 if triple_click_registered => {
+        2 if triple_click_tracked => {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(MAX_DBCLICK_INTERVAL).await;
-                if TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed)
+                if is_triple_click_tracked()
                     && !SHORTCUT_PAUSED.load(Ordering::Relaxed)
                     && SHORTCUT_SUSPEND.load(Ordering::Relaxed) == 0
                 {
@@ -385,7 +354,7 @@ fn record_click(
     now: Instant,
     pos: (f64, f64),
     is_valid_cursor: bool,
-    triple_click_registered: bool,
+    triple_click_tracked: bool,
 ) -> (u8, u64) {
     let epoch = *MOUSE_CLICK_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
     let mut click = Click {
@@ -413,7 +382,7 @@ fn record_click(
     }
     debug!("Detected mouse click count: {}", click.count);
     LAST_CLICK.set(
-        if click.count == 3 || (click.count == 2 && !triple_click_registered) {
+        if click.count == 3 || (click.count == 2 && !triple_click_tracked) {
             None
         } else {
             Some(click)
@@ -479,6 +448,7 @@ fn is_ibeam_cursor() -> bool {
 
 /// Emit mouse event; the frontend fetches the selection when needed.
 fn emit_event(shortcut: &str, click_epoch: Option<u64>) -> Result<(), AppError> {
+    let copy_epoch = CopyEpoch::current();
     if let Some(app) = APP_HANDLE.lock()?.as_ref() {
         let app_id = match get_shortcut_context(app, shortcut) {
             Ok(context) if context.blocked => return Ok(()),
@@ -489,6 +459,7 @@ fn emit_event(shortcut: &str, click_epoch: Option<u64>) -> Result<(), AppError> 
         let event_data = serde_json::json!({
             "shortcut": shortcut,
             "selection": "",
+            "copyEpoch": copy_epoch,
             "appId": app_id
         });
         if let Some(epoch) = click_epoch {
@@ -834,15 +805,17 @@ mod tests {
         #[cfg(target_os = "windows")]
         let modifier = Key::ControlLeft;
 
-        // A late synthetic event reaches this detector after shortcut handling resumes.
-        // Other applications' injected shortcuts must still count as user copy operations.
-        for (marker, should_interrupt) in [
-            (SIMULATED_INPUT_MARKER, false),
-            (0, true),
-            (enigo::EVENT_MARKER, true),
+        // Exercise the listener both while shortcuts are paused and after a late synthetic release.
+        for (paused, marker, should_interrupt) in [
+            (false, SIMULATED_INPUT_MARKER, false),
+            (true, SIMULATED_INPUT_MARKER, false),
+            (true, 0, false),
+            (false, 0, true),
+            (false, enigo::EVENT_MARKER, true),
         ] {
+            SHORTCUT_PAUSED.store(paused, Ordering::Relaxed);
             COPY_MODIFIER_PRESSED.set(false);
-            CLIPBOARD_RESTORE_INTERRUPTED.store(false, Ordering::Relaxed);
+            let pending_copy = CopyEpoch::current();
             for event_type in [
                 EventType::KeyPress(modifier),
                 EventType::KeyPress(Key::KeyC),
@@ -858,10 +831,10 @@ mod tests {
                     usb_hid: 0,
                     extra_data: marker as _,
                 };
-                detect_user_copy_operation(&event);
+                handle_mouse_event(event);
             }
             assert_eq!(
-                CLIPBOARD_RESTORE_INTERRUPTED.swap(false, Ordering::Relaxed),
+                pending_copy != CopyEpoch::current(),
                 should_interrupt,
                 "unexpected copy interruption for marker {marker:#x}",
             );

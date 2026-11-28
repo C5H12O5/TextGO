@@ -319,6 +319,13 @@ export const popupWindowSize = persisted<WindowSize>('popupWindowSize', DEFAULT_
 // number of history records to retain
 export const historySize = persisted<number>('historySize', 5);
 
+// whether to copy mouse-triggered selections to the clipboard
+export const copyOnSelect = persisted<boolean>('copyOnSelect', false, {
+  onchange: (enabled) => {
+    invoke('set_copy_on_select', { enabled });
+  }
+});
+
 // whether to enable clipboard fallback for text selection
 export const forceGetSelection = persisted<boolean>('forceGetSelection', true, {
   onchange: (enabled) => {

@@ -1,9 +1,9 @@
 use super::identifier::{get_frontmost_context, FrontmostContext};
 use crate::error::AppError;
 use crate::{
-    IBEAM_CURSOR, LONG_PRESS, LONG_PRESS_DURATION, MOUSE_CLICK_EPOCH, REGISTERED_SHORTCUTS,
-    SETTINGS_STORE, SHORTCUT_PAUSED, SHORTCUT_SUSPEND, TOOLBAR_HIDE_ON_SCROLL,
-    TRIPLE_CLICK_REGISTERED,
+    is_triple_click_tracked, IBEAM_CURSOR, LONG_PRESS, LONG_PRESS_DURATION, MOUSE_CLICK_EPOCH,
+    REGISTERED_SHORTCUTS, SETTINGS_STORE, SHORTCUT_PAUSED, SHORTCUT_SUSPEND,
+    TOOLBAR_HIDE_ON_SCROLL, TRIPLE_CLICK_REGISTERED,
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -67,7 +67,7 @@ impl ShortcutHandlerGuard {
     pub fn suspend() -> Self {
         let mut epoch = MOUSE_CLICK_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
         SHORTCUT_SUSPEND.fetch_add(1, Ordering::Relaxed);
-        if TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) {
+        if is_triple_click_tracked() {
             *epoch = epoch.wrapping_add(1);
         }
         ShortcutHandlerGuard
@@ -96,7 +96,7 @@ pub fn pause_shortcut_handling(
     {
         let mut epoch = MOUSE_CLICK_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
         SHORTCUT_PAUSED.store(true, Ordering::Relaxed);
-        if TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) {
+        if is_triple_click_tracked() {
             *epoch = epoch.wrapping_add(1);
         }
     }
@@ -210,6 +210,16 @@ pub fn is_shortcut_registered(shortcut: String) -> Result<bool, AppError> {
 #[tauri::command]
 pub fn set_force_get_selection(enabled: bool) -> Result<(), AppError> {
     crate::FORCE_GET_SELECTION.store(enabled, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Set the copy on select state.
+#[tauri::command]
+pub fn set_copy_on_select(enabled: bool) -> Result<(), AppError> {
+    let mut epoch = MOUSE_CLICK_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+    if super::clipboard::change_copy_on_select(enabled) {
+        *epoch = epoch.wrapping_add(1);
+    }
     Ok(())
 }
 
