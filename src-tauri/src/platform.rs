@@ -1,7 +1,15 @@
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_pasteboard;
+#[cfg(target_os = "macos")]
+pub(crate) use macos_pasteboard::AutomaticClipboardSnapshot;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_clipboard;
+#[cfg(target_os = "windows")]
+pub(crate) use windows_clipboard::AutomaticClipboardSnapshot;
 
 #[cfg(target_os = "macos")]
 pub use macos::{

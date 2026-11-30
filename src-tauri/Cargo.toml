@@ -64,6 +64,9 @@ rdev = { git = "https://github.com/C5H12O5/rdev", rev = "e1145ce" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSFilePromiseReceiver", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 core-graphics = { version = "0.25.0", features = ["elcapitan"] }
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", rev = "da9c9a8" }
 plist = "1.10.3"
@@ -71,7 +74,10 @@ plist = "1.10.3"
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.55.0"
 windows = { version = "0.62.2", features = [
+  "Win32_Graphics_Gdi",
   "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Variant",
   "Win32_System_Threading",

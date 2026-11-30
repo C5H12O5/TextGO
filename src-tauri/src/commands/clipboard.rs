@@ -240,7 +240,9 @@ pub(super) async fn capture_automatic_clipboard<
                 let Some(revision) = platform::clipboard_revision() else {
                     return Ok(None);
                 };
-                let contents = CLIPBOARD.lock()?.as_ref()?.get(&ALL_FORMATS)?;
+                let Some(contents) = platform::AutomaticClipboardSnapshot::capture() else {
+                    return Ok(None);
+                };
                 Ok((platform::clipboard_revision() == Some(revision))
                     .then_some((revision, (manual, contents))))
             })
@@ -258,7 +260,7 @@ async fn wait_for_automatic_reply(
     timeout: Duration,
     baseline: u64,
     manual: u64,
-    contents: Vec<clipboard_rs::ClipboardContent>,
+    contents: platform::AutomaticClipboardSnapshot,
 ) -> Result<String, AppError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -268,32 +270,37 @@ async fn wait_for_automatic_reply(
             read_changed_text(baseline, platform::clipboard_revision, || {
                 let clipboard = CLIPBOARD.lock()?;
                 let clipboard = clipboard.as_ref()?;
-                match clipboard.get_text() {
-                    Ok(text) if !text.is_empty() => Ok(Some((text, is_line_copy(clipboard)))),
-                    // Some targets explicitly publish empty text or just clear the board.
-                    // Give delayed writers the full timeout before restoring this revision.
-                    Ok(_) if expired => Ok(Some((String::new(), true))),
-                    Err(_) if expired && clipboard.available_formats()?.is_empty() => {
-                        Ok(Some((String::new(), true)))
-                    }
-                    _ => Ok(None),
-                }
+                read_automatic_content(
+                    clipboard.get_text().ok(),
+                    expired,
+                    || is_line_copy(clipboard),
+                    || {
+                        Ok((
+                            clipboard.available_formats()?.is_empty(),
+                            clipboard.has(ContentFormat::Text),
+                        ))
+                    },
+                )
             })
         })?;
-        if let Some((revision, (text, empty_selection))) = reply {
-            return with_copy_state(guard, move |state, clipboard, allowed| {
+        if let Some((revision, content)) = reply {
+            return with_copy_state(guard, move |state, _, allowed| {
+                let source_current = allowed && guard.matches(state);
+                let Some(text) = content.selection(source_current) else {
+                    return Ok(String::new());
+                };
                 Ok(
                     match automatic_reply(
                         revision,
                         platform::clipboard_revision(),
                         state.manual_copy_unchanged(manual),
-                        allowed && guard.matches(state),
-                        empty_selection,
+                        source_current,
+                        text.is_empty(),
                     ) {
                         CopyReply::Accept => text,
                         CopyReply::Ignore => String::new(),
                         CopyReply::Restore => {
-                            restore_clipboard(clipboard, contents)?;
+                            contents.restore(revision)?;
                             String::new()
                         }
                     },
@@ -304,6 +311,54 @@ async fn wait_for_automatic_reply(
             return Ok(String::new());
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutomaticContent {
+    Text(String),
+    Empty,
+    NonText,
+}
+
+impl AutomaticContent {
+    fn selection(self, source_current: bool) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text),
+            // A different window may have copied an image of its own.
+            Self::NonText if !source_current => None,
+            Self::NonText | Self::Empty => Some(String::new()),
+        }
+    }
+}
+
+fn read_automatic_content(
+    text: Option<String>,
+    expired: bool,
+    is_line_copy: impl FnOnce() -> bool,
+    formats: impl FnOnce() -> Result<(bool, bool), AppError>,
+) -> Result<Option<AutomaticContent>, AppError> {
+    if let Some(text) = text {
+        if !text.is_empty() {
+            return Ok(Some(if is_line_copy() {
+                AutomaticContent::Empty
+            } else {
+                AutomaticContent::Text(text)
+            }));
+        }
+        return Ok(expired.then_some(AutomaticContent::Empty));
+    }
+    // A target can publish an image or clear the board before adding its text.
+    if !expired {
+        return Ok(None);
+    }
+    let (empty, has_text) = formats()?;
+    Ok(if empty {
+        Some(AutomaticContent::Empty)
+    } else if has_text {
+        None // An unreadable text representation is not a confirmed non-text reply.
+    } else {
+        Some(AutomaticContent::NonText)
+    })
 }
 
 // No clipboard write occurs during the snapshot. The platform validates the
@@ -560,6 +615,50 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::{poll_fn, Future};
     use std::task::Poll;
+
+    #[test]
+    fn image_only_reply_waits_for_text_before_rolling_back() {
+        let image = |expired| {
+            read_automatic_content(None, expired, || panic!("no text"), || Ok((false, false)))
+                .unwrap()
+        };
+        assert_eq!(image(false), None);
+        assert_eq!(image(true), Some(AutomaticContent::NonText));
+        assert_eq!(image(true).unwrap().selection(true), Some(String::new()));
+        assert_eq!(image(true).unwrap().selection(false), None);
+        assert_eq!(
+            read_automatic_content(
+                Some("late text".into()),
+                false,
+                || false,
+                || panic!("text is available")
+            )
+            .unwrap(),
+            Some(AutomaticContent::Text("late text".into())),
+        );
+        assert_eq!(
+            read_automatic_content(None, true, || false, || Ok((false, true))).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_automatic_content(None, true, || false, || Ok((true, false))).unwrap(),
+            Some(AutomaticContent::Empty)
+        );
+    }
+
+    #[test]
+    fn incomplete_automatic_backup_never_sends_copy() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let result = automatic_copy_transaction(
+                || Ok(None::<(u64, ())>),
+                |_| async { panic!("sent Copy despite an unrepresentable clipboard format") },
+                |_, _| async { panic!("waited for a copy that was never sent") },
+            )
+            .await
+            .unwrap();
+            assert!(result.is_empty());
+        });
+    }
 
     #[test]
     fn unanswered_copy_leaves_clipboard_readable_and_identical_text_needs_a_new_revision() {
