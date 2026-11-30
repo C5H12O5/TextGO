@@ -24,8 +24,13 @@ const guardCode = compileFunction(
   'createExecutionGuard'
 );
 
+const mouseShortcutCode = compileFunction(
+  readFileSync(new URL('../src/lib/helpers.ts', import.meta.url), 'utf8'),
+  'isMouseShortcut'
+);
+
 // Run the real matcher/evaluator with in-memory settings and native APIs replaced by recording stubs.
-function fixture(predicates = [], onInvoke) {
+function fixture(predicates = [], onInvoke, realExecutor = false) {
   const calls = [];
   const errors = [];
   const executions = [];
@@ -34,6 +39,7 @@ function fixture(predicates = [], onInvoke) {
   const timers = [];
   const stores = {
     predicates: { current: predicates, ready: Promise.resolve() },
+    copyOnSelect: { current: false, ready: Promise.resolve() },
     regexps: { current: [] },
     models: { current: [] },
     shortcuts: { current: {}, ready: Promise.resolve() },
@@ -70,8 +76,12 @@ function fixture(predicates = [], onInvoke) {
     if (id === '@tauri-apps/plugin-http') return { fetch: async () => ({ ok: true }) };
     if (id === '@tauri-apps/api/window') return { getCurrentWindow: () => ({ label: 'main' }) };
     if (id === '@tauri-apps/api/event') return { listen: async (event, handler) => listeners.set(event, handler) };
-    if (id === './helpers') return { isMouseShortcut: (shortcut) => shortcut === 'MouseClick+MouseMove' };
-    if (id === '$lib/executor') {
+    if (id === '@tauri-apps/plugin-opener') return {};
+    if (id === './helpers' || id === '$lib/helpers') {
+      const constants = createContext({ ...load('$lib/constants') });
+      return { isMouseShortcut: runInContext(mouseShortcutCode + '\nisMouseShortcut', constants) };
+    }
+    if (id === '$lib/executor' && !realExecutor) {
       return {
         createExecutionGuard,
         execute: async (rule, selection) => executions.push({ rule, selection })
@@ -79,7 +89,7 @@ function fixture(predicates = [], onInvoke) {
     }
     if (id.startsWith('es-toolkit')) return require(id);
     if (id === './constants') id = '$lib/constants';
-    assert.ok(['$lib/constants', '$lib/evaluator', '$lib/matcher', '$lib/shortcut'].includes(id), id);
+    assert.ok(['$lib/constants', '$lib/evaluator', '$lib/executor', '$lib/matcher', '$lib/shortcut'].includes(id), id);
     if (modules.has(id)) return modules.get(id);
     const source = readFileSync(new URL(`../src/lib/${id.slice('$lib/'.length)}.ts`, import.meta.url), 'utf8');
     const { outputText } = ts.transpileModule(source, {
@@ -321,20 +331,173 @@ test('mouse toolbar predicates receive the event appId after fetching missing se
   assert.equal(f.errors.length, 0);
 });
 
-test('mouse auto-copy uses the copy epoch from the gesture and skips rules for whitespace', async () => {
-  const shortcut = 'MouseClick+MouseMove';
-  for (const hasRules of [false, true]) {
-    const f = fixture([], async () => ' \t\n');
-    f.stores.copyOnSelect = { current: true, ready: Promise.resolve() };
-    if (hasRules) f.stores.shortcuts.current[shortcut] = { mode: 'toolbar', rules: [rule('any')] };
+test('with copy on select off, only active mouse rules fetch and act on a selection', async () => {
+  const f = fixture([], async (command) => (command === 'get_selection' ? ' original ' : undefined));
+  const { DRAG_SHORTCUT, DBCLICK_SHORTCUT, TRIPLE_CLICK_SHORTCUT, SHIFT_CLICK_SHORTCUT } = f.load('$lib/constants');
+  f.load('$lib/shortcut');
+  const handle = f.listeners.get('shortcut');
+  for (const shortcut of [DRAG_SHORTCUT, DBCLICK_SHORTCUT, TRIPLE_CLICK_SHORTCUT, SHIFT_CLICK_SHORTCUT]) {
+    const rules = [{ id: 'any', case: '', action: 'copy', shortcut }];
+    for (const group of [
+      undefined,
+      { disabled: true, rules },
+      { rules: [] },
+      { mode: 'quiet', rules },
+      { mode: 'toolbar', rules }
+    ]) {
+      f.calls.length = 0;
+      f.executions.length = 0;
+      f.stores.shortcuts.current[shortcut] = group;
+      await handle({ payload: { shortcut, selection: '' } });
+      const commands = f.calls.map(({ command }) => command);
+      if (group?.mode === 'quiet') {
+        assert.deepEqual(commands, ['get_selection']);
+        assert.equal(f.executions[0].selection, ' original ');
+      } else if (group?.mode === 'toolbar') {
+        assert.deepEqual(commands, ['get_selection', 'show_toolbar']);
+        assert.equal(JSON.parse(f.calls[1].args.payload).selection, ' original ');
+      } else {
+        assert.deepEqual(commands, []);
+        assert.equal(f.executions.length, 0);
+      }
+    }
+  }
+  assert.equal(f.errors.length, 0);
+});
+
+test('enabled mouse gestures use their captured text once, including with empty or disabled rule groups', async () => {
+  const f = fixture([], async (command) => assert.equal(command, 'show_toolbar'));
+  const { DRAG_SHORTCUT, DBCLICK_SHORTCUT, TRIPLE_CLICK_SHORTCUT, SHIFT_CLICK_SHORTCUT } = f.load('$lib/constants');
+  f.stores.copyOnSelect.current = true;
+  f.load('$lib/shortcut');
+  const handle = (payload) => f.listeners.get('shortcut')({ payload });
+  let captureId = 0;
+  for (const shortcut of [DRAG_SHORTCUT, DBCLICK_SHORTCUT, TRIPLE_CLICK_SHORTCUT, SHIFT_CLICK_SHORTCUT]) {
+    const rules = [{ id: 'any', case: '', action: 'copy', shortcut }];
+    for (const group of [
+      undefined,
+      { disabled: true, rules },
+      { rules: [] },
+      { mode: 'quiet', rules },
+      { mode: 'toolbar', rules }
+    ]) {
+      for (const selection of [' original word ', '  ', '']) {
+        f.calls.length = f.executions.length = 0;
+        f.stores.shortcuts.current[shortcut] = group;
+        captureId++;
+        await handle({ shortcut, captureId, pending: true });
+        await handle({ shortcut, captureId, selection });
+        await handle({ shortcut, captureId, selection });
+        const active = !!selection.trim() && !!group?.mode;
+        assert.deepEqual(
+          f.executions.map((result) => result.selection),
+          active && group.mode === 'quiet' ? [selection] : []
+        );
+        assert.deepEqual(
+          f.calls.map(({ command }) => command),
+          active && group.mode === 'toolbar' ? ['show_toolbar'] : []
+        );
+      }
+    }
+  }
+  assert.deepEqual(f.errors, []);
+});
+
+test('pending double click invalidates older predicates immediately and a late completion cannot supersede a newer one', async () => {
+  for (const mode of ['quiet', 'toolbar']) {
+    const f = fixture(
+      [
+        {
+          id: 'slow',
+          script:
+            'async function matches(data) { if (data.selection === "A") { window.started(); await window.wait; } return true; }'
+        }
+      ],
+      async (command) => assert.equal(command, 'show_toolbar')
+    );
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    f.context.started = started.resolve;
+    f.context.wait = release.promise;
+    const { DBCLICK_SHORTCUT: shortcut } = f.load('$lib/constants');
+    f.stores.shortcuts.current[shortcut] = { mode, rules: [rule('slow')] };
     f.load('$lib/shortcut');
-    await f.listeners.get('shortcut')({ payload: { shortcut, selection: '', copyEpoch: 7 } });
+    const handle = (payload) => f.listeners.get('shortcut')({ payload });
+    const first = handle({ shortcut, selection: 'A' });
+    await started.promise;
+    await handle({ shortcut, captureId: 2, pending: true });
+    release.resolve();
+    await first;
+    assert.deepEqual(f.executions, []);
+    assert.deepEqual(f.calls, []);
+    await handle({ shortcut, captureId: 3, pending: true });
+    await handle({ shortcut, captureId: 2, selection: 'B' });
+    await handle({ shortcut, captureId: 3, selection: 'C' });
+    const results = mode === 'quiet' ? f.executions : f.calls.map(({ args }) => JSON.parse(args.payload));
+    assert.deepEqual(
+      results.map(({ selection }) => selection),
+      ['C']
+    );
+    assert.deepEqual(f.errors, []);
+  }
+});
+
+test('disabling during native capture cannot start an ordinary selection read', async () => {
+  const f = fixture();
+  const shortcut = 'Shift+MouseClick';
+  f.load('$lib/shortcut');
+  const handle = (payload) => f.listeners.get('shortcut')({ payload });
+  f.stores.copyOnSelect.current = true;
+  await handle({ shortcut, captureId: 1, pending: true });
+  f.stores.copyOnSelect.current = false;
+  await handle({ shortcut, captureId: 1, selection: '' });
+  await handle({ shortcut, selection: '' });
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.errors, []);
+});
+
+test('a running script keeps ordinary behavior and discards its output after an automatic gesture', async () => {
+  for (const automatic of [false, true]) {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const f = fixture(
+      [],
+      async (command) => {
+        if (command === 'get_clipboard_text') return 'original';
+        if (command === 'execute_shell') {
+          started.resolve();
+          return release.promise;
+        }
+        assert.equal(command, 'enter_text');
+      },
+      true
+    );
+    f.stores.scripts = { current: [{ id: 'slow', lang: 'shell', script: 'test' }] };
+    const { execute, createExecutionGuard } = f.load('$lib/executor');
+    const first = execute({ action: 'script-slow', outputMode: 'replace', shortcut: 'keyboard' }, 'A');
+    await started.promise;
+    createExecutionGuard(automatic);
+    release.resolve('old result');
+    await first;
     assert.deepEqual(
       f.calls.map(({ command }) => command),
-      ['get_selection']
+      automatic ? ['get_clipboard_text', 'execute_shell'] : ['get_clipboard_text', 'execute_shell', 'enter_text']
     );
-    assert.equal(f.calls[0].args.copyEpoch, 7);
-    assert.equal(f.errors.length, 0);
+    assert.deepEqual(f.errors, []);
+  }
+});
+
+test('long press opens only the paste toolbar with either setting', async () => {
+  for (const enabled of [true, false]) {
+    const f = fixture([], async (command) => assert.equal(command, 'show_toolbar'));
+    f.stores.copyOnSelect.current = enabled;
+    f.load('$lib/shortcut');
+    await f.listeners.get('shortcut')({ payload: { shortcut: 'LongPress', selection: '' } });
+    assert.deepEqual(
+      f.calls.map(({ command }) => command),
+      ['show_toolbar']
+    );
+    assert.equal(JSON.parse(f.calls[0].args.payload).rules[0].action, 'paste');
   }
 });
 

@@ -17,6 +17,17 @@ pub use windows::{
     FocusTarget, PasteAnchor,
 };
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{get_selection_window, send_automatic_copy};
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{get_selection_window, send_automatic_copy};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionWindow {
+    pub process: u32,
+    pub window: isize,
+}
+
 /// Progress of a paste into the focused text element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteProgress {

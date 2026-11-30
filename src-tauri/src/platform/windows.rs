@@ -86,6 +86,57 @@ pub fn get_focus_target() -> Option<FocusTarget> {
     }
 }
 
+pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
+    let window = get_focus_target()?;
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(HWND(window as *mut _), Some(&mut process)) };
+    (thread != 0).then_some(super::SelectionWindow { process, window })
+}
+
+pub(crate) fn send_automatic_copy(
+    source: super::SelectionWindow,
+    allowed: impl FnOnce() -> bool,
+) -> Result<bool, AppError> {
+    use crate::commands::{available_windows_copy_chord, send_copy_chord, windows_copy_key};
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_COPY};
+
+    let chord = {
+        let registered = crate::REGISTERED_SHORTCUTS.lock()?;
+        available_windows_copy_chord(
+            crate::USE_CTRL_C.load(std::sync::atomic::Ordering::Relaxed),
+            |ctrl_c| {
+                let key = if ctrl_c { Code::KeyC } else { Code::Insert };
+                registered.contains_key(&Shortcut::new(Some(Modifiers::CONTROL), key).id)
+            },
+        )
+    };
+    if let Some(ctrl_c) = chord {
+        return send_copy_chord(windows_copy_key(ctrl_c), false, allowed);
+    }
+    // Both system copy chords are registered. Address the focused control directly.
+    unsafe {
+        let window = HWND(source.window as *mut _);
+        let thread = GetWindowThreadProcessId(window, None);
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if thread == 0
+            || GetGUIThreadInfo(thread, &mut info).is_err()
+            || info.hwndActive != window
+            || info.hwndFocus.is_invalid()
+            || !allowed()
+        {
+            return Ok(false);
+        }
+        PostMessageW(Some(info.hwndFocus), WM_COPY, WPARAM(0), LPARAM(0))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(true)
+}
+
 /// Activate the window that owned focus before the popup opened.
 pub fn activate_focus_target(target: FocusTarget) -> Result<(), AppError> {
     unsafe {

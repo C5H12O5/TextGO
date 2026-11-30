@@ -1,5 +1,6 @@
 use crate::commands::{
-    get_shortcut_context, handle_manual_copy, send_copy_keys, CopyEpoch, ShortcutHandlerGuard,
+    get_shortcut_context, handle_manual_copy, read_selection, send_copy_keys, CopyEpoch, CopyGuard,
+    ShortcutHandlerGuard, AUTOMATIC_COPY_KEYS,
 };
 use crate::error::AppError;
 use crate::input::lock_enigo;
@@ -105,9 +106,19 @@ const TRIPLE_CLICK_SHORTCUT: &str = "MouseClick+MouseClick+MouseClick";
 
 /// Handle mouse event.
 pub fn handle_mouse_event(event: Event) {
+    // An automatic copy must not look like physical input cancelling a pending double click.
+    if event.extra_data as u64 == u64::from(SIMULATED_INPUT_MARKER)
+        && (COPY_ON_SELECT.load(Ordering::Relaxed) || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed))
+        && matches!(
+            event.event_type,
+            EventType::KeyPress(_) | EventType::KeyRelease(_)
+        )
+    {
+        return;
+    }
     // check if shortcut handling is suspended or paused
     if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0 || SHORTCUT_PAUSED.load(Ordering::Relaxed) {
-        if COPY_ON_SELECT.load(Ordering::Relaxed) {
+        if COPY_ON_SELECT.load(Ordering::Relaxed) || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed) {
             detect_user_copy_operation(&event);
         }
         if is_triple_click_tracked() {
@@ -179,7 +190,11 @@ fn detect_user_copy_operation(event: &Event) {
         EventType::KeyPress(key) => {
             update_copy_modifier_state(key, true);
 
-            if matches!(key, Key::KeyC) && COPY_MODIFIER_PRESSED.get() {
+            let automatic = COPY_ON_SELECT.load(Ordering::Relaxed)
+                || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed);
+            if COPY_MODIFIER_PRESSED.get()
+                && is_manual_copy_key(key, cfg!(target_os = "windows"), automatic)
+            {
                 handle_manual_copy();
             }
         }
@@ -188,6 +203,10 @@ fn detect_user_copy_operation(event: &Event) {
         }
         _ => (),
     }
+}
+
+fn is_manual_copy_key(key: Key, windows: bool, automatic: bool) -> bool {
+    key == Key::KeyC || (windows && automatic && key == Key::Insert)
 }
 
 /// Update platform copy modifier state (Ctrl on Windows, Command on macOS).
@@ -208,6 +227,8 @@ fn handle_mouse_press() -> Result<(), AppError> {
     // cancel pending double click before fetching selection
     // preserve the click sequence for triple click detection
     cancel_pending_click(false);
+    // A plain destination click can move focus within the same window.
+    CopyEpoch::begin_mouse_selection();
     let pressed_at = Instant::now();
 
     // start tracking potential drag
@@ -316,10 +337,15 @@ fn handle_mouse_release() -> Result<(), AppError> {
         return Ok(());
     }
 
-    // Resolve double versus triple click before reading the selection or simulating copy.
+    // Rules remain exclusive. Capture an automatic double-click copy while its source still has focus.
     let pos = mouse_pos()?;
     let (count, epoch) = record_click(Instant::now(), pos, is_valid_cursor, triple_click_tracked);
     match count {
+        2 if COPY_ON_SELECT.load(Ordering::Relaxed) => {
+            if let Some(copy_epoch) = CopyEpoch::begin_mouse_selection() {
+                start_automatic_selection(DBCLICK_SHORTCUT, copy_epoch, Some(epoch))?;
+            }
+        }
         2 if triple_click_tracked => {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(MAX_DBCLICK_INTERVAL).await;
@@ -446,32 +472,116 @@ fn is_ibeam_cursor() -> bool {
     }
 }
 
-/// Emit mouse event; the frontend fetches the selection when needed.
-fn emit_event(shortcut: &str, click_epoch: Option<u64>) -> Result<(), AppError> {
-    let copy_epoch = CopyEpoch::current();
-    if let Some(app) = APP_HANDLE.lock()?.as_ref() {
-        let app_id = match get_shortcut_context(app, shortcut) {
-            Ok(context) if context.blocked => return Ok(()),
-            Ok(context) => context.app_id,
-            Err(_) => String::new(),
-        };
+/// Bind the capture to this gesture before yielding to the clipboard or frontend.
+fn start_automatic_selection(
+    shortcut: &'static str,
+    copy_epoch: CopyEpoch,
+    double_click: Option<u64>,
+) -> Result<(), AppError> {
+    let deadline = tokio::time::Instant::now() + MAX_DBCLICK_INTERVAL;
+    let Some(app) = APP_HANDLE.lock()?.clone() else {
+        return Ok(());
+    };
+    let source = platform::get_selection_window();
+    app.emit(
+        "shortcut",
+        serde_json::json!({
+            "shortcut": shortcut, "captureId": copy_epoch, "pending": true
+        }),
+    )?;
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let guard = CopyGuard::Automatic(copy_epoch, source);
+    let context = get_shortcut_context(&app, shortcut)?;
+    if context.blocked {
+        return Ok(());
+    }
 
-        let event_data = serde_json::json!({
-            "shortcut": shortcut,
-            "selection": "",
-            "copyEpoch": copy_epoch,
-            "appId": app_id
-        });
-        if let Some(epoch) = click_epoch {
-            // recheck click epoch after locking APP_HANDLE and checking blacklist
-            // keep the lock until the event is emitted to prevent cancellation races
-            dispatch_pending_double_click(epoch, || {
-                app.emit("shortcut", event_data)?;
-                Ok(())
-            })?;
-            return Ok(());
+    tauri::async_runtime::spawn(async move {
+        let capture = read_selection(app.clone(), true, guard);
+        let dispatch = |selection: String| -> Result<(), AppError> {
+            if guard.is_current() {
+                app.emit(
+                    "shortcut",
+                    serde_json::json!({
+                        "shortcut": shortcut, "selection": selection, "appId": context.app_id,
+                        "captureId": copy_epoch
+                    }),
+                )?;
+            }
+            Ok(())
+        };
+        if let Some(epoch) = double_click {
+            let _ = copy_before_double_click_rules(
+                epoch,
+                capture,
+                async {
+                    tokio::time::sleep_until(deadline).await;
+                    guard.can_read()
+                },
+                dispatch,
+            )
+            .await;
+        } else if let Ok(selection) = capture.await {
+            if !selection.trim().is_empty() {
+                let _ = dispatch(selection);
+            }
         }
-        let _ = app.emit("shortcut", event_data);
+    });
+    Ok(())
+}
+
+async fn copy_before_double_click_rules(
+    epoch: u64,
+    capture: impl std::future::Future<Output = Result<String, AppError>>,
+    source_still_active_at_deadline: impl std::future::Future<Output = bool>,
+    dispatch: impl FnOnce(String) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let selection = capture.await?;
+    if !selection.trim().is_empty() && source_still_active_at_deadline.await {
+        dispatch_pending_double_click(epoch, || dispatch(selection))?;
+    }
+    Ok(())
+}
+
+fn mouse_shortcut_app_id(app: &tauri::AppHandle, shortcut: &str) -> Option<String> {
+    match get_shortcut_context(app, shortcut) {
+        Ok(context) if context.blocked => None,
+        Ok(context) => Some(context.app_id),
+        Err(_) => Some(String::new()),
+    }
+}
+
+/// Emit mouse event; the frontend fetches the selection when needed.
+fn emit_event(shortcut: &'static str, click_epoch: Option<u64>) -> Result<(), AppError> {
+    if shortcut != "LongPress" && click_epoch.is_none() {
+        if let Some(copy_epoch) = CopyEpoch::begin_mouse_selection() {
+            return start_automatic_selection(shortcut, copy_epoch, None);
+        }
+    }
+    let app = APP_HANDLE.lock()?.clone();
+    if let Some(app) = app {
+        let Some(app_id) = mouse_shortcut_app_id(&app, shortcut) else {
+            return Ok(());
+        };
+        let dispatch = || -> Result<(), AppError> {
+            app.emit(
+                "shortcut",
+                serde_json::json!({
+                    "shortcut": shortcut,
+                    "selection": "",
+                    "appId": app_id
+                }),
+            )?;
+            Ok(())
+        };
+        if let Some(epoch) = click_epoch {
+            // Recheck after the blacklist lookup, before invalidating a newer selection.
+            dispatch_pending_double_click(epoch, dispatch)?;
+        } else {
+            dispatch()?;
+        }
     }
 
     Ok(())
@@ -611,8 +721,11 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
 
+    static CLICK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn click_sequences_keep_double_and_triple_clicks_exclusive() {
+        let _test = CLICK_TEST.lock().unwrap();
         let start = Instant::now();
         let pos = (10.0, 10.0);
 
@@ -796,6 +909,76 @@ mod tests {
         cancellation.join().unwrap();
         assert!(!dispatch_pending_double_click(epoch, || panic!("replayed dispatch")).unwrap());
         cancel_pending_click(true);
+    }
+
+    #[test]
+    fn double_click_copies_before_destination_press_or_triple_click() {
+        let _test = CLICK_TEST.lock().unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let source = (10., 10.);
+            let start = Instant::now();
+            for destination in [None, Some((50., 50.)), Some(source)] {
+                cancel_pending_click(true);
+                record_click(start, source, true, true);
+                let second = start + Duration::from_millis(50);
+                let (count, epoch) = record_click(second, source, true, true);
+                assert_eq!(count, 2);
+                let clipboard = Cell::new("original");
+                let double_rule = Cell::new(false);
+                copy_before_double_click_rules(
+                    epoch,
+                    async {
+                        clipboard.set("word");
+                        Ok("word".into())
+                    },
+                    async {
+                        if let Some(pos) = destination {
+                            // A new press cancels the pending rule, preserving a possible third click.
+                            assert_eq!(clipboard.get(), "word");
+                            cancel_pending_click(false);
+                            record_third_press(second + Duration::from_millis(50), pos);
+                            let (count, _) =
+                                record_click(second + Duration::from_millis(60), pos, true, true);
+                            assert_eq!(count, if pos == source { 3 } else { 1 });
+                        }
+                        true
+                    },
+                    |selection| {
+                        assert_eq!(selection, "word");
+                        double_rule.set(true);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(clipboard.get(), "word");
+                assert_eq!(double_rule.get(), destination.is_none());
+            }
+            let epoch = *MOUSE_CLICK_EPOCH.lock().unwrap();
+            copy_before_double_click_rules(
+                epoch,
+                async { Ok("word".into()) },
+                async { false }, // Another window became active without a mouse press.
+                |_| panic!("dispatched a rule after losing the source window"),
+            )
+            .await
+            .unwrap();
+            cancel_pending_click(true);
+        });
+    }
+
+    #[test]
+    fn manual_insert_only_interrupts_an_active_windows_auto_copy() {
+        for windows in [true, false] {
+            for automatic in [true, false] {
+                assert!(is_manual_copy_key(Key::KeyC, windows, automatic));
+                assert_eq!(
+                    is_manual_copy_key(Key::Insert, windows, automatic),
+                    windows && automatic
+                );
+                assert!(!is_manual_copy_key(Key::KeyV, windows, automatic));
+            }
+        }
     }
 
     #[test]

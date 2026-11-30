@@ -64,6 +64,7 @@ rdev = { git = "https://github.com/C5H12O5/rdev", rev = "e1145ce" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
+core-graphics = { version = "0.25.0", features = ["elcapitan"] }
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", rev = "da9c9a8" }
 plist = "1.10.3"
 

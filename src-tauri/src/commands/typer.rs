@@ -1,4 +1,4 @@
-use crate::commands::clipboard::{set_clipboard_text, with_clipboard_backup};
+use crate::commands::clipboard::{with_paste_clipboard, write_paste_text};
 use crate::commands::keyboard::send_paste_keys;
 use crate::commands::shortcut::ShortcutHandlerGuard;
 use crate::error::AppError;
@@ -41,7 +41,7 @@ pub async fn enter_text(
         let anchor = platform::get_paste_anchor().ok();
 
         // set clipboard text
-        set_clipboard_text(text.clone())?;
+        write_paste_text(text.clone())?;
 
         // send paste shortcut
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -61,11 +61,7 @@ pub async fn enter_text(
     };
 
     // keep text in clipboard if clipboard is true, otherwise backup and restore
-    if clipboard.unwrap_or(false) {
-        do_enter_text().await
-    } else {
-        with_clipboard_backup(do_enter_text).await
-    }
+    with_paste_clipboard(clipboard.unwrap_or(false), do_enter_text).await
 }
 
 /// Wait for the target to report the paste, then select the inserted text.

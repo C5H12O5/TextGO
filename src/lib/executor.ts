@@ -40,19 +40,21 @@ import SwapIcon from 'phosphor-svelte/lib/SwapIcon';
 type Executor = (
   rule: Rule,
   entry: Entry,
-  placement?: WindowPlacement,
-  isCurrent?: () => boolean
+  placement: WindowPlacement | undefined,
+  request: { isCurrent: () => boolean; canApplyResult: () => boolean }
 ) => Promise<boolean | string>;
 
 /**
  * Start a request shared across windows, invalidating earlier shortcut matching and prompt detection.
  *
+ * @param automaticSelection - discard unfinished action output when a new automatic mouse capture begins
  * @returns synchronous check that becomes false when a newer request starts in any window
  * @throws if shared browser storage is unavailable
  */
-export function createExecutionGuard(): () => boolean {
+export function createExecutionGuard(automaticSelection = false): () => boolean {
   const requestId = crypto.randomUUID();
   localStorage.setItem('executionRequestId', requestId);
+  if (automaticSelection) localStorage.setItem('automaticSelectionId', requestId);
   return () => localStorage.getItem('executionRequestId') === requestId;
 }
 
@@ -282,7 +284,7 @@ const defaultExecutor: Executor = async (rule) => {
 /**
  * Script executor - executes user-defined scripts.
  */
-const scriptExecutor: Executor = async (rule, entry, placement) => {
+const scriptExecutor: Executor = async (rule, entry, placement, { canApplyResult }) => {
   if (!rule.action.startsWith(SCRIPT_MARK)) {
     return false;
   }
@@ -300,6 +302,7 @@ const scriptExecutor: Executor = async (rule, entry, placement) => {
 
   console.debug(`Executing script: ${scriptId}`);
   const result = await executeScript(script, entry);
+  if (!canApplyResult()) return true;
   // save history record
   entry.actionType = 'script';
   entry.actionLabel = scriptId;
@@ -340,7 +343,7 @@ const scriptExecutor: Executor = async (rule, entry, placement) => {
  * @param isCurrent - checks whether the triggering selection has been superseded
  * @returns promise resolving to whether the prompt action was handled, including cancelled requests
  */
-const promptExecutor: Executor = async (rule, entry, placement, isCurrent = () => true) => {
+const promptExecutor: Executor = async (rule, entry, placement, { isCurrent }) => {
   if (!rule.action.startsWith(PROMPT_MARK)) {
     return false;
   }
@@ -480,6 +483,12 @@ export async function execute(
   placement?: WindowPlacement,
   isCurrent: () => boolean = rule.preview ? () => true : createExecutionGuard()
 ): Promise<string> {
+  // Preserve ordinary in-flight actions. An automatic gesture explicitly supersedes
+  // their output, including scripts that started before the switch was enabled.
+  const captureId = localStorage.getItem('automaticSelectionId');
+  const fromCapture = captureId !== null && captureId === localStorage.getItem('executionRequestId');
+  const canApplyResult = () =>
+    localStorage.getItem('automaticSelectionId') === captureId && (!fromCapture || isCurrent());
   const datetime = new Date().toISOString();
   const clipboard = await invoke<string>('get_clipboard_text');
 
@@ -495,7 +504,8 @@ export async function execute(
 
   // execute executors in chain until one succeeds
   for (const executor of EXECUTORS) {
-    const result = await executor(rule, entry, placement, isCurrent);
+    if (!canApplyResult()) return '';
+    const result = await executor(rule, entry, placement, { isCurrent, canApplyResult });
     if (result) {
       return typeof result === 'string' ? result : '';
     }

@@ -291,6 +291,62 @@ pub fn get_focus_target() -> Option<FocusTarget> {
     get_frontmost_app_pid()
 }
 
+pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
+    use core_foundation::{dictionary::CFDictionary, number::CFNumber};
+    use core_graphics::window::*;
+
+    let pid = get_frontmost_app_pid()?;
+    let windows = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)?;
+    // WindowServer returns windows front to back. These numeric fields are available
+    // even when an application does not expose its focused window to Accessibility.
+    windows.iter().find_map(|item| unsafe {
+        let info = CFDictionary::<CFString, CFNumber>::wrap_under_get_rule((*item).cast());
+        let number = |key| info.find(CFString::wrap_under_get_rule(key))?.to_i64();
+        if number(kCGWindowOwnerPID)? != i64::from(pid) || number(kCGWindowLayer)? != 0 {
+            return None;
+        }
+        Some(super::SelectionWindow {
+            process: pid as u32,
+            window: number(kCGWindowNumber)? as isize,
+        })
+    })
+}
+
+pub(crate) fn send_automatic_copy(
+    source: super::SelectionWindow,
+    allowed: impl FnOnce() -> bool,
+) -> Result<bool, AppError> {
+    use core_graphics::event::{CGEvent, CGEventFlags, EventField, KeyCode};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+
+    let copy = Shortcut::new(Some(Modifiers::SUPER), Code::KeyC);
+    if !crate::REGISTERED_SHORTCUTS.lock()?.contains_key(&copy.id) {
+        return crate::commands::send_copy_chord(enigo::Key::Unicode('c'), false, allowed);
+    }
+    // Cmd+C belongs to a user rule. Deliver the copy directly to the source process.
+    let event_source = CGEventSource::new(CGEventSourceStateID::Private)
+        .map_err(|()| "Cannot create copy event source")?;
+    let key_event = |down| {
+        CGEvent::new_keyboard_event(event_source.clone(), KeyCode::ANSI_C, down)
+            .map_err(|()| "Cannot create copy key event")
+    };
+    let events = [key_event(true)?, key_event(false)?];
+    if !allowed() {
+        return Ok(false);
+    }
+    for event in events {
+        event.set_flags(CGEventFlags::CGEventFlagCommand);
+        event.set_string("c");
+        event.set_integer_value_field(
+            EventField::EVENT_SOURCE_USER_DATA,
+            crate::SIMULATED_INPUT_MARKER.into(),
+        );
+        event.post_to_pid(source.process as i32);
+    }
+    Ok(true)
+}
+
 /// Activate the application that owned focus before the popup opened.
 pub fn activate_focus_target(target: FocusTarget) -> Result<(), AppError> {
     unsafe {
