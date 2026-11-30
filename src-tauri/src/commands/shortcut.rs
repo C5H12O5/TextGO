@@ -13,15 +13,23 @@ use tauri_plugin_store::StoreExt;
 
 /// Reuse the blacklist's application lookup when a shortcut uses a predicate.
 /// Application identifiers are captured before fetching the selection asynchronously.
-pub fn get_shortcut_context(app: &AppHandle, shortcut: &str) -> Result<FrontmostContext, AppError> {
+pub(crate) fn get_shortcut_context(
+    app: &AppHandle,
+    shortcut: &str,
+    source: Option<crate::platform::SelectionWindow>,
+) -> Result<FrontmostContext, AppError> {
     let store = app.store(SETTINGS_STORE)?;
-    Ok(get_frontmost_context(store.get("blacklist"), || {
-        shortcut_uses_predicate(
-            store.get("shortcuts").as_ref(),
-            store.get("predicates").as_ref(),
-            shortcut,
-        )
-    }))
+    Ok(get_frontmost_context(
+        store.get("blacklist"),
+        source,
+        || {
+            shortcut_uses_predicate(
+                store.get("shortcuts").as_ref(),
+                store.get("predicates").as_ref(),
+                shortcut,
+            )
+        },
+    ))
 }
 
 /// Only enabled shortcut groups referencing an existing, non-empty predicate need appId.

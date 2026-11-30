@@ -20,7 +20,19 @@ pub fn get_app_id(app_path: String) -> Result<String, AppError> {
 /// Returns true if any blacklist rule matches, false otherwise.
 #[tauri::command]
 pub fn is_blocked(app: AppHandle) -> Result<bool, AppError> {
-    Ok(get_frontmost_context(app.store(SETTINGS_STORE)?.get("blacklist"), || false).blocked)
+    blacklist_blocks(&app, None)
+}
+
+pub(super) fn blacklist_blocks(
+    app: &AppHandle,
+    source: Option<platform::SelectionWindow>,
+) -> Result<bool, AppError> {
+    Ok(
+        get_frontmost_context(app.store(SETTINGS_STORE)?.get("blacklist"), source, || {
+            false
+        })
+        .blocked,
+    )
 }
 
 /// Blacklist decision and optional identifier for the frontmost application.
@@ -33,6 +45,7 @@ pub struct FrontmostContext {
 /// Reuse the blacklist's application lookup when its identifier is also needed.
 pub(super) fn get_frontmost_context(
     blacklist: Option<Value>,
+    source: Option<platform::SelectionWindow>,
     needs_app_id: impl FnOnce() -> bool,
 ) -> FrontmostContext {
     let blacklist = read_blacklist(blacklist);
@@ -40,7 +53,10 @@ pub(super) fn get_frontmost_context(
         &blacklist,
         needs_app_id,
         platform::get_frontmost_app_id,
-        platform::get_frontmost_url,
+        || match source {
+            Some(window) => platform::automatic_website(window),
+            None => platform::get_frontmost_url().into(),
+        },
     )
 }
 
@@ -56,11 +72,11 @@ fn read_blacklist(value: Option<Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn check_frontmost_context(
+pub(super) fn check_frontmost_context(
     blacklist: &[String],
     needs_app_id: impl FnOnce() -> bool,
     get_app_id: impl Fn() -> Option<String>,
-    get_url: impl FnOnce() -> Option<String>,
+    get_url: impl FnOnce() -> platform::Website,
 ) -> FrontmostContext {
     // separate website rules and app rules
     let (website_rules, app_rules): (Vec<_>, Vec<_>) =
@@ -83,18 +99,8 @@ fn check_frontmost_context(
     });
 
     // Preserve application-first matching and skip further work after a block.
-    let blocked = blocked_by_app
-        || (!website_rules.is_empty()
-            && get_url().is_some_and(|url| {
-                debug!("Checking website blacklist for url: {}", url);
-                website_rules.iter().any(|rule| {
-                    if matches_wildcard(rule.trim_end_matches('/'), url.trim_end_matches('/')) {
-                        debug!("Website blocked by rule: {}", rule);
-                        return true;
-                    }
-                    false
-                })
-            }));
+    let blocked =
+        blocked_by_app || (!website_rules.is_empty() && website_blocked(get_url(), &website_rules));
 
     // Application rules already attempted the lookup; do not retry even if it failed.
     if !blocked && app_rules.is_empty() && needs_app_id() {
@@ -105,6 +111,28 @@ fn check_frontmost_context(
         blocked,
         app_id: app_id.unwrap_or_default(),
     }
+}
+
+fn website_blocked(page: platform::Website, rules: &[&String]) -> bool {
+    let (url, confirmed) = match page {
+        platform::Website::UnknownBrowserPage => return true,
+        platform::Website::Other(None) => return false,
+        platform::Website::Other(Some(url)) => (url, false),
+        platform::Website::BrowserUrl(url) => (url, true),
+    };
+    debug!("Checking website blacklist for url: {}", url);
+    let trimmed = url.trim_end_matches('/');
+    rules.iter().any(|rule| {
+        let pattern = WildMatch::new_case_insensitive(rule.trim_end_matches('/'));
+        // A confirmed directory URL ending in '/' also matches a trailing '/*'.
+        // Ordinary shortcuts retain their existing trailing-slash normalization.
+        let blocked =
+            pattern.matches(trimmed) || (confirmed && trimmed != url && pattern.matches(&url));
+        if blocked {
+            debug!("Website blocked by rule: {}", rule);
+        }
+        blocked
+    })
 }
 
 /// Check if a rule is for websites (starts with http:// or https://).
@@ -193,10 +221,51 @@ mod tests {
                     calls.set(calls.get() + 1);
                     Some("com.apple.Safari".to_string())
                 },
-                || Some(url.to_string()),
+                || Some(url.to_string()).into(),
             );
             assert_eq!(context.blocked, blocked);
             assert_eq!(calls.get(), expected_calls);
+        }
+    }
+
+    #[test]
+    fn automatic_copies_require_a_confirmed_browser_url_only_for_website_rules() {
+        use platform::Website;
+        let websites = ["https://blocked.example/*".to_owned()];
+        let evaluate = |page| {
+            check_frontmost_context(&websites, || false, || panic!("no app rule"), || page).blocked
+        };
+        for unknown in [
+            None,
+            Some(""),
+            Some("about:blank"),
+            Some("file:///test"),
+            Some("https://"),
+        ] {
+            assert!(evaluate(Website::browser_document(
+                unknown.map(str::to_owned)
+            )));
+        }
+        assert!(evaluate(Website::browser_document(Some(
+            "HTTPS://BLOCKED.EXAMPLE/page".into()
+        ))));
+        assert!(!evaluate(Website::browser_document(Some(
+            "https://allowed.example/".into()
+        ))));
+        let directory = "https://blocked.example/".to_owned();
+        assert!(evaluate(Website::browser_document(Some(directory.clone()))));
+        assert!(!evaluate(Website::from(Some(directory))));
+        assert!(!evaluate(Website::from(None))); // ordinary unreadable URL keeps main's behavior
+        for rules in [vec![], vec!["native.editor".to_owned()]] {
+            assert!(
+                !check_frontmost_context(
+                    &rules,
+                    || false,
+                    || Some("browser".into()),
+                    || panic!("no website rules")
+                )
+                .blocked
+            );
         }
     }
 
@@ -213,7 +282,7 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Some("com.apple.Safari".to_string())
             },
-            || Some("https://blocked.example/page".to_string()),
+            || Some("https://blocked.example/page".to_string()).into(),
         );
         assert!(context.blocked);
         assert_eq!(calls.get(), 1);

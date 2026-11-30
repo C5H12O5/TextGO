@@ -74,6 +74,8 @@ unsafe extern "C" {
 
     unsafe fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
 
+    unsafe fn _AXUIElementGetWindow(element: CFTypeRef, window: *mut u32) -> i32;
+
     unsafe fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
 
     unsafe fn AXUIElementCopyAttributeValue(
@@ -296,20 +298,49 @@ pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
     use core_graphics::window::*;
 
     let pid = get_frontmost_app_pid()?;
+    let app = get_application_element(pid).ok()?;
+    let focused = get_element_attribute(&app, "AXFocusedWindow").ok();
+    let mut id = 0;
+    if focused.is_some_and(|element| unsafe {
+        _AXUIElementGetWindow(element.as_CFTypeRef(), &mut id) == 0 && id != 0
+    }) {
+        return Some(super::SelectionWindow {
+            process: pid as u32,
+            window: id as isize,
+        });
+    }
+
+    // Without a focused AX window we can still bind a single visible window.
+    // Z-order alone cannot distinguish a floating panel from a focused sibling.
     let windows = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)?;
-    // WindowServer returns windows front to back. These numeric fields are available
-    // even when an application does not expose its focused window to Accessibility.
-    windows.iter().find_map(|item| unsafe {
+    let candidates = windows.iter().filter_map(|item| unsafe {
         let info = CFDictionary::<CFString, CFNumber>::wrap_under_get_rule((*item).cast());
         let number = |key| info.find(CFString::wrap_under_get_rule(key))?.to_i64();
-        if number(kCGWindowOwnerPID)? != i64::from(pid) || number(kCGWindowLayer)? != 0 {
+        if number(kCGWindowOwnerPID)? != i64::from(pid) {
             return None;
         }
-        Some(super::SelectionWindow {
-            process: pid as u32,
-            window: number(kCGWindowNumber)? as isize,
-        })
+        Some((number(kCGWindowLayer)?, number(kCGWindowNumber)?))
+    });
+    let window = unambiguous_window(candidates)?;
+    Some(super::SelectionWindow {
+        process: pid as u32,
+        window: window as isize,
     })
+}
+
+fn unambiguous_window(windows: impl Iterator<Item = (i64, i64)>) -> Option<i64> {
+    let mut candidates = windows.filter(|(layer, _)| matches!(layer, 0 | 3 | 8));
+    let (_, window) = candidates.next()?;
+    candidates.next().is_none().then_some(window)
+}
+
+pub(crate) fn clipboard_revision() -> Option<u64> {
+    unsafe {
+        let class = objc_getClass(c"NSPasteboard".as_ptr());
+        let board = objc_call_ptr(class, sel_registerName(c"generalPasteboard".as_ptr()));
+        (!board.is_null())
+            .then(|| objc_call!(board, sel_registerName(c"changeCount".as_ptr()), isize) as u64)
+    }
 }
 
 pub(crate) fn send_automatic_copy(
@@ -485,7 +516,7 @@ fn get_selected_range(element: &CFType) -> Result<CFRange, AppError> {
 }
 
 /// Get selected text in currently focused element.
-pub fn get_selection() -> Result<String, AppError> {
+pub fn get_selection(automatic: bool) -> Result<Option<String>, AppError> {
     // get focused element, if failed, try to enable AXAPI for special apps and retry
     let focused_element = match get_focused_element() {
         Ok(element) => element,
@@ -500,7 +531,14 @@ pub fn get_selection() -> Result<String, AppError> {
 
     // Strategy 1: try to get selected text directly from focused element
     if let Some(text) = get_selected_text(&focused_element) {
-        return Ok(text);
+        return Ok(Some(text));
+    }
+
+    if automatic
+        && get_selected_range(&focused_element)
+            .is_ok_and(|range| range.location >= 0 && range.length == 0)
+    {
+        return Ok(Some(String::new()));
     }
 
     // Strategy 2: if focused element has no selected text, try traversing child elements
@@ -515,7 +553,9 @@ pub fn get_selection() -> Result<String, AppError> {
                             // wrap pointer as CFType
                             let child = CFType::wrap_under_get_rule(child_ptr);
                             if let Some(text) = get_selected_text(&child) {
-                                return Ok(text);
+                                if !automatic || !text.is_empty() {
+                                    return Ok(Some(text));
+                                }
                             }
                         }
                     }
@@ -524,8 +564,7 @@ pub fn get_selection() -> Result<String, AppError> {
         }
     }
 
-    // if not found, return empty string
-    Ok(String::new())
+    Ok(None)
 }
 
 /// Get the coordinates of the bottom-right corner of the selected text.
@@ -764,6 +803,113 @@ pub fn get_frontmost_app_id() -> Option<String> {
     }
 }
 
+// Launch Services includes browsers other than the user's default.
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    fn LSCopyAllHandlersForURLScheme(scheme: CFStringRef) -> core_foundation::array::CFArrayRef;
+}
+
+fn browser_process(pid: i32) -> Option<bool> {
+    unsafe {
+        let app = objc_call_ptr_i32(
+            objc_getClass(c"NSRunningApplication".as_ptr()),
+            sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()),
+            pid,
+        );
+        if app.is_null() {
+            return None;
+        }
+        let id = objc_call_ptr(app, sel_registerName(c"bundleIdentifier".as_ptr()));
+        if id.is_null() {
+            // An unbundled native application is not a Launch Services browser.
+            return Some(false);
+        }
+        let id = CFString::wrap_under_get_rule(id.cast());
+        for scheme in ["https", "http"] {
+            let handlers =
+                LSCopyAllHandlersForURLScheme(CFString::new(scheme).as_concrete_TypeRef());
+            if handlers.is_null() {
+                return None;
+            }
+            let handlers = CFArray::<CFString>::wrap_under_create_rule(handlers);
+            if handlers.iter().any(|handler| *handler == id) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+/// Only the source window's document or its focused web area's URL identifies a page.
+/// Text in form fields and links in the document can refer to a different website.
+pub(crate) fn automatic_website(source: super::SelectionWindow) -> super::Website {
+    let pid = source.process as i32;
+    let app = get_application_element(pid).ok();
+    let window = app
+        .as_ref()
+        .and_then(|app| get_element_attribute(app, "AXFocusedWindow").ok())
+        .filter(|window| {
+            let mut id = 0;
+            unsafe {
+                _AXUIElementGetWindow(window.as_CFTypeRef(), &mut id) == 0
+                    && id as isize == source.window
+            }
+        });
+    let document = window
+        .as_ref()
+        .and_then(|window| get_element_attribute(window, "AXDocument").ok())
+        .and_then(ax_url);
+    let missing_document = document.is_none();
+    let page = super::Website::browser_document(document);
+    if matches!(page, super::Website::BrowserUrl(_)) {
+        return page;
+    }
+
+    match browser_process(pid) {
+        Some(false) => window
+            .and_then(|window| find_url_in_element(&window, 0, 10))
+            .into(),
+        Some(true) if missing_document => {
+            let url = app
+                .zip(window)
+                .and_then(|(app, window)| focused_web_area_url(&app, &window));
+            super::Website::browser_document(url)
+        }
+        _ => super::Website::UnknownBrowserPage,
+    }
+}
+
+fn focused_web_area_url(app: &CFType, window: &CFType) -> Option<String> {
+    let mut element = get_element_attribute(app, "AXFocusedUIElement").ok()?;
+    let mut document = None;
+    for _ in 0..64 {
+        if &element == window {
+            return document;
+        }
+        let role = get_element_attribute(&element, "AXRole")
+            .ok()?
+            .downcast::<CFString>()?;
+        if role == CFString::from_static_string("AXWebArea") {
+            document = get_element_attribute(&element, "AXURL")
+                .ok()
+                .and_then(ax_url);
+        }
+        element = get_element_attribute(&element, "AXParent").ok()?;
+    }
+    None
+}
+
+fn ax_url(value: CFType) -> Option<String> {
+    value
+        .downcast::<CFString>()
+        .map(|s| s.to_string())
+        .or_else(|| {
+            value
+                .downcast::<core_foundation::url::CFURL>()
+                .map(|url| url.get_string().to_string())
+        })
+}
+
 /// Get the current website URL from the frontmost browser.
 pub fn get_frontmost_url() -> Option<String> {
     unsafe {
@@ -839,6 +985,18 @@ fn find_url_in_element(element: &CFType, depth: usize, max_depth: usize) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_floating_or_modal_window_can_own_a_selection() {
+        for layer in [0, 3, 8] {
+            assert_eq!(
+                unambiguous_window([(25, 7), (layer, 9)].into_iter()),
+                Some(9)
+            );
+        }
+        assert_eq!(unambiguous_window([(3, 2), (0, 1)].into_iter()), None);
+        assert_eq!(unambiguous_window([(25, 7)].into_iter()), None);
+    }
 
     fn range(location: isize, length: isize) -> CFRange {
         CFRange { location, length }

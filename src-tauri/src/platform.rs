@@ -18,14 +18,41 @@ pub use windows::{
 };
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{get_selection_window, send_automatic_copy};
+pub(crate) use macos::{
+    automatic_website, clipboard_revision, get_selection_window, send_automatic_copy,
+};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{get_selection_window, send_automatic_copy};
+pub(crate) use windows::{
+    automatic_website, clipboard_revision, copy_modifier_down, get_selection_window,
+    send_automatic_copy,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SelectionWindow {
     pub process: u32,
     pub window: isize,
+}
+
+/// Only an identified browser needs to reject a selection when its active URL is unavailable.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Website {
+    BrowserUrl(String),
+    UnknownBrowserPage,
+    Other(Option<String>),
+}
+
+impl Website {
+    pub(crate) fn browser_document(url: Option<String>) -> Self {
+        url.and_then(|value| tauri::Url::parse(&value).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            .map_or(Self::UnknownBrowserPage, |url| Self::BrowserUrl(url.into()))
+    }
+}
+
+impl From<Option<String>> for Website {
+    fn from(url: Option<String>) -> Self {
+        Self::Other(url)
+    }
 }
 
 /// Progress of a paste into the focused text element.

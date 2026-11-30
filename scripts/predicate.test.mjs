@@ -487,6 +487,39 @@ test('a running script keeps ordinary behavior and discards its output after an 
   }
 });
 
+test('mouse rule templates and Paste use the clipboard available at execution', async () => {
+  for (const enabled of [false, true]) {
+    let clipboard = enabled ? 'selected word' : 'original clipboard';
+    let pasted;
+    const f = fixture(
+      [],
+      async (command) => {
+        if (command === 'get_clipboard_text') return clipboard;
+        assert.equal(command, 'send_paste_keys');
+        pasted = clipboard;
+      },
+      true
+    );
+    f.stores.copyOnSelect.current = enabled;
+    f.stores.entries = { current: [] };
+    f.stores.historySize = { current: 10 };
+    const { execute, renderPrompt, createExecutionGuard } = f.load('$lib/executor');
+    const paste = { action: 'paste', shortcut: 'Shift+MouseClick', history: true };
+    const selection = 'selected word';
+    const guard = createExecutionGuard(enabled);
+    await execute(paste, selection, undefined, guard);
+    assert.equal(
+      renderPrompt('{{clipboard}} / {{selection}}', f.stores.entries.current[0]),
+      clipboard + ' / ' + selection
+    );
+    assert.equal(pasted, clipboard);
+    clipboard = 'copied while the toolbar was open';
+    await execute(paste, selection, undefined, guard);
+    assert.equal(pasted, clipboard);
+    assert.equal(f.stores.entries.current[0].clipboard, clipboard);
+  }
+});
+
 test('long press opens only the paste toolbar with either setting', async () => {
   for (const enabled of [true, false]) {
     const f = fixture([], async (command) => assert.equal(command, 'show_toolbar'));

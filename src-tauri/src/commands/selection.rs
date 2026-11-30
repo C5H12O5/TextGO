@@ -1,4 +1,6 @@
-use crate::commands::clipboard::{get_clipboard_text, with_clipboard_backup_unless, CopyGuard};
+use crate::commands::clipboard::{
+    capture_automatic_clipboard, get_clipboard_text, with_clipboard_backup, CopyGuard,
+};
 use crate::commands::keyboard::send_copy_keys;
 use crate::commands::shortcut::ShortcutHandlerGuard;
 use crate::error::AppError;
@@ -16,6 +18,11 @@ static MAX_WAIT_TIME: AtomicU64 = AtomicU64::new(COPY_TIMEOUT_MS);
 
 fn should_copy_selection(enabled: bool, text: &str) -> bool {
     enabled && !text.is_empty()
+}
+
+// An empty result from the focused control is authoritative for automatic copies.
+fn native_result(text: Option<String>, automatic: bool) -> Option<String> {
+    text.filter(|text| automatic || !text.is_empty())
 }
 
 /// Get selected text.
@@ -38,23 +45,23 @@ pub(crate) async fn read_selection(
     }
 
     // try using platform native API to get selected text first
-    if let Ok(text) = platform::get_selection() {
-        if !text.is_empty() {
-            guard.cache_selection(None);
-            if should_copy_selection(guard.is_automatic(), &text) {
-                let selected = text.clone();
-                match guard
-                    .update_clipboard(move |clipboard| Ok(clipboard.set_text(selected)?))
-                    .await
-                {
-                    Ok(false) => return Ok(String::new()),
-                    Err(e) => warn!("Failed to copy selected text to clipboard: {e}"),
-                    Ok(true) => (),
-                }
+    let automatic = guard.is_automatic();
+    if let Some(text) = native_result(platform::get_selection(automatic).ok().flatten(), automatic)
+    {
+        guard.cache_selection(None);
+        if should_copy_selection(automatic, &text) {
+            let selected = text.clone();
+            match guard
+                .update_clipboard(move |clipboard| Ok(clipboard.set_text(selected)?))
+                .await
+            {
+                Ok(false) => return Ok(String::new()),
+                Err(e) => warn!("Failed to copy selected text to clipboard: {e}"),
+                Ok(true) => (),
             }
-
-            return Ok(text);
         }
+
+        return Ok(text);
     }
 
     // if force get selection is disabled, skip clipboard fallback
@@ -65,11 +72,15 @@ pub(crate) async fn read_selection(
     // if native API fails, fall back to clipboard method
     warn!("Failed to get selection natively, fallback to clipboard method");
     let text = get_selection_fallback(app, mouse, guard).await?;
-    Ok(if guard.can_read() {
+    Ok(confirmed_fallback(text, || guard.can_read()))
+}
+
+fn confirmed_fallback(text: String, source_allowed: impl FnOnce() -> bool) -> String {
+    if text.is_empty() || source_allowed() {
         text
     } else {
         String::new()
-    })
+    }
 }
 
 /// Get selected text through clipboard.
@@ -79,60 +90,62 @@ async fn get_selection_fallback(
     guard: CopyGuard,
 ) -> Result<String, AppError> {
     guard.cache_selection(None);
-    // use backup-operation-restore mode; copy on select keeps the copied selection instead
-    with_clipboard_backup_unless(
-        guard,
-        true,
-        || async move {
-            // send copy shortcut
-            // https://github.com/enigo-rs/enigo/issues/153
-            let _copy_keys = guard.is_automatic().then(AutomaticCopyKeys::start);
-            if let CopyGuard::Automatic(_, source) = guard {
+    if let CopyGuard::Automatic(_, source) = guard {
+        // A normal Shift+click often releases Shift just after mouse-up. Give it
+        // time before using WM_COPY for controls whose modifiers remain held.
+        #[cfg(target_os = "windows")]
+        for _ in 0..20 {
+            if !platform::copy_modifier_down() || !guard.is_current() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        return capture_automatic_clipboard(
+            guard,
+            Duration::from_millis(COPY_TIMEOUT_MS),
+            move |revision| async move {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 app.run_on_main_thread(move || {
-                    let sent = platform::send_automatic_copy(source, || guard.can_read());
+                    let sent = platform::send_automatic_copy(source, || {
+                        guard.can_read() && platform::clipboard_revision() == Some(revision)
+                    });
                     let _ = sender.send(sent);
                 })?;
-                if !receiver.await.map_err(|error| error.to_string())?? {
-                    return Ok(String::new());
-                }
-            } else {
-                let _ = app.run_on_main_thread(move || {
-                    let _ = send_copy_keys(Some(false), Some(!mouse));
-                });
-            }
+                receiver.await.map_err(|error| error.to_string())?
+            },
+        )
+        .await;
+    }
 
-            let max_wait_ms = if guard.is_automatic() {
-                COPY_TIMEOUT_MS
-            } else {
-                MAX_WAIT_TIME.load(Ordering::Relaxed)
-            };
-            let selected_text =
-                wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await;
+    with_clipboard_backup(true, || async move {
+        let _ = app.run_on_main_thread(move || {
+            let _ = send_copy_keys(Some(false), Some(!mouse));
+        });
+        let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
+        let selected_text =
+            wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await;
 
-            if selected_text.is_empty() {
-                warn!(
-                    "Clipboard did not change within {} ms, possibly no text selected",
-                    max_wait_ms
-                );
-            } else if !guard.is_automatic() {
-                guard.cache_selection(Some(&selected_text));
-                // adjust max wait time for next time
-                MAX_WAIT_TIME
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                        if current > 200 {
-                            Some((current - 100).max(200))
-                        } else {
-                            Some(current)
-                        }
-                    })
-                    .ok();
-            }
+        if selected_text.is_empty() {
+            warn!(
+                "Clipboard did not change within {} ms, possibly no text selected",
+                max_wait_ms
+            );
+        } else {
+            guard.cache_selection(Some(&selected_text));
+            // adjust max wait time for next time
+            MAX_WAIT_TIME
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    if current > 200 {
+                        Some((current - 100).max(200))
+                    } else {
+                        Some(current)
+                    }
+                })
+                .ok();
+        }
 
-            Ok(selected_text)
-        },
-        |text| should_copy_selection(guard.is_automatic(), text),
-    )
+        Ok(selected_text)
+    })
     .await
 }
 
@@ -158,10 +171,10 @@ pub(super) async fn wait_for_copied_text(
 // Automatic fallbacks are serialized by the clipboard transaction.
 pub(crate) static AUTOMATIC_COPY_KEYS: AtomicBool = AtomicBool::new(false);
 
-struct AutomaticCopyKeys;
+pub(super) struct AutomaticCopyKeys;
 
 impl AutomaticCopyKeys {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         AUTOMATIC_COPY_KEYS.store(true, Ordering::Relaxed);
         Self
     }
@@ -181,4 +194,28 @@ fn auto_copy_preserves_whitespace_and_ignores_empty_selections() {
         assert!(!should_copy_selection(false, selection));
     }
     assert!(!should_copy_selection(true, ""));
+}
+
+#[cfg(test)]
+#[test]
+fn only_nonempty_fallbacks_recheck_the_source_before_dispatch() {
+    assert!(confirmed_fallback(String::new(), || panic!("no result to dispatch")).is_empty());
+    assert_eq!(confirmed_fallback(" text ".into(), || true), " text ");
+    assert!(confirmed_fallback(" text ".into(), || false).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn only_automatic_reads_treat_a_confirmed_empty_selection_as_final() {
+    for automatic in [true, false] {
+        assert_eq!(native_result(None, automatic), None);
+        assert_eq!(
+            native_result(Some(" ".into()), automatic).as_deref(),
+            Some(" ")
+        );
+        assert_eq!(
+            native_result(Some(String::new()), automatic).as_deref(),
+            automatic.then_some("")
+        );
+    }
 }

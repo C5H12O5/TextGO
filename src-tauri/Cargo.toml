@@ -69,6 +69,7 @@ tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", rev = "da9c9a
 plist = "1.10.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.55.0"
 windows = { version = "0.62.2", features = [
   "Win32_System_Com",
   "Win32_System_Ole",

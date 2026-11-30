@@ -11,7 +11,7 @@ use crate::{
     SIMULATED_INPUT_MARKER, TOOLBAR_HIDE_ON_SCROLL, TOOLBAR_MENU_OPEN,
 };
 use enigo::{Direction, Key as EnigoKey, Keyboard, Mouse};
-use log::debug;
+use log::{debug, warn};
 use rdev::{Button, Event, EventType, Key};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -146,7 +146,9 @@ pub fn handle_mouse_event(event: Event) {
             let _ = handle_mouse_move(x, y);
         }
         EventType::ButtonRelease(Button::Left) => {
-            let _ = handle_mouse_release();
+            if let Err(error) = handle_mouse_release() {
+                warn!("Could not process mouse release: {error}");
+            }
         }
         EventType::KeyPress(key) => {
             // track shift key state
@@ -311,29 +313,10 @@ fn handle_mouse_release() -> Result<(), AppError> {
     // inspired by https://github.com/0xfullex/selection-hook
     let is_valid_cursor = IS_VALID_CURSOR.get() || is_ibeam_cursor();
 
-    // check for drag end
-    if IS_DRAGGING.get() {
-        debug!("Checking for drag end (cursor: {})", is_valid_cursor);
+    if let Some(shortcut) = take_selection_gesture() {
         if is_valid_cursor {
-            // emit drag end event
-            emit_event("MouseClick+MouseMove", None)?;
+            emit_event(shortcut, None)?;
         }
-        IS_DRAGGING.set(false);
-        return Ok(());
-    }
-
-    // check for shift+click
-    if SHIFT_PRESSED.get() {
-        debug!("Checking for shift+click (cursor: {})", is_valid_cursor);
-        if is_valid_cursor {
-            // emit shift+click event
-            emit_event("Shift+MouseClick", None)?;
-        }
-
-        // avoid sticky shift state on macOS
-        #[cfg(target_os = "macos")]
-        SHIFT_PRESSED.set(false);
-
         return Ok(());
     }
 
@@ -363,6 +346,19 @@ fn handle_mouse_release() -> Result<(), AppError> {
     }
 
     Ok(())
+}
+
+// Consume release state before any fallible store lookup or event delivery.
+fn take_selection_gesture() -> Option<&'static str> {
+    if IS_DRAGGING.replace(false) {
+        return Some("MouseClick+MouseMove");
+    }
+    if SHIFT_PRESSED.get() {
+        #[cfg(target_os = "macos")]
+        SHIFT_PRESSED.set(false);
+        return Some("Shift+MouseClick");
+    }
+    None
 }
 
 /// Record whether the current press qualifies as a third click.
@@ -482,38 +478,44 @@ fn start_automatic_selection(
     let Some(app) = APP_HANDLE.lock()?.clone() else {
         return Ok(());
     };
-    let source = platform::get_selection_window();
-    app.emit(
+    let Some((source, app_id)) =
+        automatic_gesture_source(platform::get_selection_window(), |source| {
+            get_shortcut_context(&app, shortcut, Some(source))
+        })?
+    else {
+        return Ok(());
+    };
+    let guard = CopyGuard::Automatic(copy_epoch, source);
+    if !guard.is_current() {
+        return Ok(());
+    }
+    // Clipboard capture can still complete if the frontend is temporarily unreachable.
+    let notified = app.emit(
         "shortcut",
         serde_json::json!({
             "shortcut": shortcut, "captureId": copy_epoch, "pending": true
         }),
-    )?;
-    let Some(source) = source else {
-        return Ok(());
-    };
-    let guard = CopyGuard::Automatic(copy_epoch, source);
-    let context = get_shortcut_context(&app, shortcut)?;
-    if context.blocked {
-        return Ok(());
+    );
+    if let Err(error) = &notified {
+        warn!("Could not announce automatic selection: {error}");
     }
 
     tauri::async_runtime::spawn(async move {
         let capture = read_selection(app.clone(), true, guard);
         let dispatch = |selection: String| -> Result<(), AppError> {
-            if guard.is_current() {
+            if notified.is_ok() && guard.is_current() {
                 app.emit(
                     "shortcut",
                     serde_json::json!({
-                        "shortcut": shortcut, "selection": selection, "appId": context.app_id,
+                        "shortcut": shortcut, "selection": selection, "appId": app_id,
                         "captureId": copy_epoch
                     }),
                 )?;
             }
             Ok(())
         };
-        if let Some(epoch) = double_click {
-            let _ = copy_before_double_click_rules(
+        let result = if let Some(epoch) = double_click {
+            copy_before_double_click_rules(
                 epoch,
                 capture,
                 async {
@@ -522,14 +524,34 @@ fn start_automatic_selection(
                 },
                 dispatch,
             )
-            .await;
-        } else if let Ok(selection) = capture.await {
-            if !selection.trim().is_empty() {
-                let _ = dispatch(selection);
-            }
+            .await
+        } else {
+            capture.await.and_then(|selection| {
+                if selection.trim().is_empty() {
+                    Ok(())
+                } else {
+                    dispatch(selection)
+                }
+            })
+        };
+        if let Err(error) = result {
+            warn!("Could not complete automatic selection: {error}");
         }
     });
     Ok(())
+}
+
+fn automatic_gesture_source(
+    source: Option<platform::SelectionWindow>,
+    context: impl FnOnce(
+        platform::SelectionWindow,
+    ) -> Result<crate::commands::FrontmostContext, AppError>,
+) -> Result<Option<(platform::SelectionWindow, String)>, AppError> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let context = context(source)?;
+    Ok((!context.blocked).then_some((source, context.app_id)))
 }
 
 async fn copy_before_double_click_rules(
@@ -546,7 +568,7 @@ async fn copy_before_double_click_rules(
 }
 
 fn mouse_shortcut_app_id(app: &tauri::AppHandle, shortcut: &str) -> Option<String> {
-    match get_shortcut_context(app, shortcut) {
+    match get_shortcut_context(app, shortcut, None) {
         Ok(context) if context.blocked => None,
         Ok(context) => Some(context.app_id),
         Err(_) => Some(String::new()),
@@ -722,6 +744,49 @@ mod tests {
     use std::time::SystemTime;
 
     static CLICK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn only_an_identified_allowed_gesture_can_announce_a_pending_capture() {
+        let source = platform::SelectionWindow {
+            process: 12,
+            window: 3,
+        };
+        assert_eq!(
+            automatic_gesture_source(None, |_| panic!("no source")).unwrap(),
+            None
+        );
+        for blocked in [true, false] {
+            let accepted = automatic_gesture_source(Some(source), |_| {
+                Ok(crate::commands::FrontmostContext {
+                    blocked,
+                    app_id: "app".into(),
+                })
+            })
+            .unwrap();
+            assert_eq!(accepted, (!blocked).then_some((source, "app".into())));
+        }
+        assert!(
+            automatic_gesture_source(Some(source), |_| Err("store unavailable".into())).is_err()
+        );
+    }
+
+    #[test]
+    fn release_consumes_gesture_state_even_when_dispatch_fails() {
+        IS_DRAGGING.set(true);
+        SHIFT_PRESSED.set(false);
+        let dispatch = || -> Result<(), AppError> {
+            if take_selection_gesture().is_some() {
+                return Err("emit failed".into());
+            }
+            Ok(())
+        };
+        assert!(dispatch().is_err());
+        assert!(dispatch().is_ok());
+        SHIFT_PRESSED.set(true);
+        assert!(dispatch().is_err());
+        assert_eq!(SHIFT_PRESSED.get(), cfg!(target_os = "windows"));
+        SHIFT_PRESSED.set(false);
+    }
 
     #[test]
     fn click_sequences_keep_double_and_triple_clicks_exclusive() {

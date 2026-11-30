@@ -74,7 +74,7 @@ impl CopyGuard {
             source,
             || {
                 let app = crate::APP_HANDLE.lock().ok()?.clone()?;
-                super::identifier::is_blocked(app).ok()
+                super::identifier::blacklist_blocks(&app, Some(source)).ok()
             },
             platform::get_selection_window,
         )
@@ -139,8 +139,8 @@ pub(crate) fn change_copy_on_select(enabled: bool) -> bool {
 }
 
 impl CopyState {
-    fn should_restore(&self, version: u64, guard: CopyGuard, keep: bool) -> bool {
-        self.manual_copy_version == version && !(keep && guard.matches(self))
+    fn manual_copy_unchanged(&self, version: u64) -> bool {
+        self.manual_copy_version == version
     }
 
     fn setting_changed(&mut self) {
@@ -218,6 +218,214 @@ pub async fn clear_clipboard() -> Result<(), AppError> {
     run(|| Ok(CLIPBOARD.lock()?.as_ref()?.clear()?))
 }
 
+/// Automatic capture leaves existing formats available to Paste while the target
+/// processes Copy. A revision change also detects copying the same text twice.
+pub(super) async fn capture_automatic_clipboard<
+    F: std::future::Future<Output = Result<bool, AppError>>,
+>(
+    guard: CopyGuard,
+    timeout: Duration,
+    send: impl FnOnce(u64) -> F,
+) -> Result<String, AppError> {
+    automatic_copy_transaction(
+        || {
+            run(move || {
+                let manual = {
+                    let state = COPY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.matches(&state) {
+                        return Ok(None);
+                    }
+                    state.manual_copy_version
+                };
+                let Some(revision) = platform::clipboard_revision() else {
+                    return Ok(None);
+                };
+                let contents = CLIPBOARD.lock()?.as_ref()?.get(&ALL_FORMATS)?;
+                Ok((platform::clipboard_revision() == Some(revision))
+                    .then_some((revision, (manual, contents))))
+            })
+        },
+        send,
+        |baseline, (manual, contents)| {
+            wait_for_automatic_reply(guard, timeout, baseline, manual, contents)
+        },
+    )
+    .await
+}
+
+async fn wait_for_automatic_reply(
+    guard: CopyGuard,
+    timeout: Duration,
+    baseline: u64,
+    manual: u64,
+    contents: Vec<clipboard_rs::ClipboardContent>,
+) -> Result<String, AppError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let expired = tokio::time::Instant::now() >= deadline;
+        let reply = run(move || {
+            read_changed_text(baseline, platform::clipboard_revision, || {
+                let clipboard = CLIPBOARD.lock()?;
+                let clipboard = clipboard.as_ref()?;
+                match clipboard.get_text() {
+                    Ok(text) if !text.is_empty() => Ok(Some((text, is_line_copy(clipboard)))),
+                    // Some targets explicitly publish empty text or just clear the board.
+                    // Give delayed writers the full timeout before restoring this revision.
+                    Ok(_) if expired => Ok(Some((String::new(), true))),
+                    Err(_) if expired && clipboard.available_formats()?.is_empty() => {
+                        Ok(Some((String::new(), true)))
+                    }
+                    _ => Ok(None),
+                }
+            })
+        })?;
+        if let Some((revision, (text, empty_selection))) = reply {
+            return with_copy_state(guard, move |state, clipboard, allowed| {
+                Ok(
+                    match automatic_reply(
+                        revision,
+                        platform::clipboard_revision(),
+                        state.manual_copy_unchanged(manual),
+                        allowed && guard.matches(state),
+                        empty_selection,
+                    ) {
+                        CopyReply::Accept => text,
+                        CopyReply::Ignore => String::new(),
+                        CopyReply::Restore => {
+                            restore_clipboard(clipboard, contents)?;
+                            String::new()
+                        }
+                    },
+                )
+            });
+        }
+        if expired {
+            return Ok(String::new());
+        }
+    }
+}
+
+// No clipboard write occurs during the snapshot. The platform validates the
+// source inside send, after any time spent waiting for the transaction or input lock.
+async fn automatic_copy_transaction<B, S, R>(
+    snapshot: impl FnOnce() -> Result<Option<(u64, B)>, AppError>,
+    send: impl FnOnce(u64) -> S,
+    receive: impl FnOnce(u64, B) -> R,
+) -> Result<String, AppError>
+where
+    S: std::future::Future<Output = Result<bool, AppError>>,
+    R: std::future::Future<Output = Result<String, AppError>>,
+{
+    let _transaction = CLIPBOARD_TRANSACTION.lock().await;
+    let Some((baseline, backup)) = snapshot()? else {
+        return Ok(String::new());
+    };
+    let _keys = super::selection::AutomaticCopyKeys::start();
+    if !send(baseline).await? {
+        return Ok(String::new());
+    }
+    receive(baseline, backup).await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CopyReply {
+    Accept,
+    Restore,
+    Ignore,
+}
+
+fn automatic_reply(
+    observed: u64,
+    current: Option<u64>,
+    same_manual_copy: bool,
+    source_allowed: bool,
+    empty_selection: bool,
+) -> CopyReply {
+    if current != Some(observed) || !same_manual_copy {
+        CopyReply::Ignore
+    } else if source_allowed && !empty_selection {
+        CopyReply::Accept
+    } else {
+        CopyReply::Restore
+    }
+}
+
+fn read_changed_text<T>(
+    baseline: u64,
+    revision: impl Fn() -> Option<u64>,
+    read: impl FnOnce() -> Result<Option<T>, AppError>,
+) -> Result<Option<(u64, T)>, AppError> {
+    let Some(current) = revision().filter(|&v| v != baseline) else {
+        return Ok(None);
+    };
+    let text = read()?;
+    Ok(text
+        .filter(|_| revision() == Some(current))
+        .map(|text| (current, text)))
+}
+
+fn is_line_copy(clipboard: &ClipboardContext) -> bool {
+    // Visual Studio marks a whole-line copy made with a collapsed selection.
+    #[cfg(target_os = "windows")]
+    if clipboard.has(ContentFormat::Other("MSDEVLineSelect".into()))
+        || clipboard.has(ContentFormat::Other(
+            "VisualStudioEditorOperationsLineCutCopyClipboardTag".into(),
+        ))
+    {
+        return true;
+    }
+    // Chromium wraps the editor's custom MIME types in a Pickle on the system clipboard.
+    #[cfg(target_os = "macos")]
+    let format = "org.chromium.web-custom-data";
+    #[cfg(target_os = "windows")]
+    let format = "Chromium Web Custom MIME Data Format";
+    if !clipboard.has(ContentFormat::Other(format.into())) {
+        return false;
+    }
+    clipboard
+        .get_buffer(format)
+        .ok()
+        .is_some_and(|data| chromium_line_copy(&data) == Some(true))
+}
+
+fn chromium_line_copy(mut data: &[u8]) -> Option<bool> {
+    // Chromium custom_data_helper.cc writes a count, then padded UTF-16 key/value pairs.
+    fn number(data: &mut &[u8]) -> Option<usize> {
+        let (head, tail) = data.split_at_checked(4)?;
+        *data = tail;
+        Some(u32::from_le_bytes(head.try_into().ok()?) as usize)
+    }
+    fn string16<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let bytes = number(data)?.checked_mul(2)?;
+        let (field, tail) = data.split_at_checked(bytes.checked_add(3)? & !3)?;
+        *data = tail;
+        field.get(..bytes)
+    }
+    let payload_size = number(&mut data)?;
+    data = data.get(..payload_size)?;
+    for _ in 0..number(&mut data)? {
+        let key = string16(&mut data)?;
+        let value = string16(&mut data)?;
+        if key.iter().copied().eq("vscode-editor-data"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes))
+        {
+            let units: Vec<_> = value
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            let json: serde_json::Value =
+                serde_json::from_str(&String::from_utf16(&units).ok()?).ok()?;
+            return json.get("isFromEmptySelection")?.as_bool();
+        }
+    }
+    Some(false)
+}
+
 /// Backup clipboard contents, execute operation, then restore clipboard contents.
 pub(super) async fn with_paste_clipboard<F, Fut, T>(keep: bool, operation: F) -> Result<T, AppError>
 where
@@ -229,29 +437,23 @@ where
         let _transaction = CLIPBOARD_TRANSACTION.lock().await;
         return operation().await;
     }
-    with_clipboard_backup_unless(CopyGuard::ordinary(), false, operation, |_| false).await
+    with_clipboard_backup(false, operation).await
 }
 
-/// Backup clipboard contents, execute operation, then restore clipboard contents
-/// unless `keep` decides the clipboard contents produced by the operation should stay.
-pub(crate) async fn with_clipboard_backup_unless<F, Fut, T, K>(
-    guard: CopyGuard,
+/// Ordinary reads and temporary pastes restore the formats saved before the operation.
+pub(super) async fn with_clipboard_backup<F, Fut, T>(
     clear_before: bool,
     operation: F,
-    keep: K,
 ) -> Result<T, AppError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, AppError>>,
     T: Default,
-    K: FnOnce(&T) -> bool,
 {
+    let guard = CopyGuard::ordinary();
     clipboard_transaction(
         move || {
-            with_copy_state(guard, move |state, clipboard, source_allowed| {
-                if !source_allowed || (guard.is_automatic() && !guard.matches(state)) {
-                    return Ok(None);
-                }
+            with_copy_state(guard, move |state, clipboard, _| {
                 let contents = clipboard.get(&ALL_FORMATS)?;
                 if clear_before {
                     clipboard.clear()?;
@@ -261,23 +463,30 @@ where
         },
         operation,
         move |(version, contents), result| {
-            if !guard.is_automatic() && result.is_err() {
-                return Ok(()); // Preserve the ordinary paste error path.
+            if result.is_err() {
+                return Ok(());
             }
-            let keep = result.as_ref().is_ok_and(keep);
-            with_copy_state(guard, move |state, clipboard, source_allowed| {
-                if state.should_restore(version, guard, keep && source_allowed) {
-                    if contents.is_empty() {
-                        clipboard.clear()?;
-                    } else {
-                        clipboard.set(contents)?;
-                    }
+            with_copy_state(guard, move |state, clipboard, _| {
+                if state.manual_copy_unchanged(version) {
+                    restore_clipboard(clipboard, contents)?;
                 }
                 Ok(())
             })
         },
     )
     .await
+}
+
+fn restore_clipboard(
+    clipboard: &ClipboardContext,
+    contents: Vec<clipboard_rs::ClipboardContent>,
+) -> Result<(), AppError> {
+    if contents.is_empty() {
+        clipboard.clear()?;
+    } else {
+        clipboard.set(contents)?;
+    }
+    Ok(())
 }
 
 static CLIPBOARD_TRANSACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -353,6 +562,98 @@ mod tests {
     use std::task::Poll;
 
     #[test]
+    fn unanswered_copy_leaves_clipboard_readable_and_identical_text_needs_a_new_revision() {
+        let revision = Cell::new(Some(21));
+        let read = || Ok(Some(("same text", "<b>same text</b>")));
+        assert_eq!(
+            read_changed_text::<()>(
+                21,
+                || revision.get(),
+                || panic!("still the original clipboard")
+            )
+            .unwrap(),
+            None
+        );
+        revision.set(Some(22));
+        assert_eq!(
+            read_changed_text(21, || revision.get(), read).unwrap(),
+            Some((22, ("same text", "<b>same text</b>")))
+        );
+        assert_eq!(
+            read_changed_text(
+                21,
+                || revision.get(),
+                || {
+                    revision.set(Some(23));
+                    read()
+                }
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn automatic_copy_restores_only_its_own_stale_or_whole_line_reply() {
+        assert_eq!(
+            automatic_reply(2, Some(2), true, true, false),
+            CopyReply::Accept
+        );
+        assert_eq!(
+            automatic_reply(2, Some(2), true, false, false),
+            CopyReply::Restore
+        );
+        assert_eq!(
+            automatic_reply(2, Some(2), true, true, true),
+            CopyReply::Restore
+        );
+        for current in [Some(3), None] {
+            assert_eq!(
+                automatic_reply(2, current, true, false, true),
+                CopyReply::Ignore
+            );
+        }
+        assert_eq!(
+            automatic_reply(2, Some(2), false, false, false),
+            CopyReply::Ignore
+        );
+    }
+
+    #[test]
+    fn only_explicit_editor_line_copy_metadata_rejects_a_fallback_selection() {
+        fn pickle(fields: &[(&str, &str)]) -> Vec<u8> {
+            let mut payload = (fields.len() as u32).to_le_bytes().to_vec();
+            for &(key, value) in fields {
+                for field in [key, value] {
+                    let units: Vec<_> = field.encode_utf16().collect();
+                    payload.extend((units.len() as u32).to_le_bytes());
+                    payload.extend(units.into_iter().flat_map(u16::to_le_bytes));
+                    payload.resize(payload.len().next_multiple_of(4), 0);
+                }
+            }
+            let mut data = (payload.len() as u32).to_le_bytes().to_vec();
+            data.extend(payload);
+            data
+        }
+        let json = r#"{"isFromEmptySelection":true}"#;
+        let data = pickle(&[("other", "ignored"), ("vscode-editor-data", json)]);
+        assert_eq!(chromium_line_copy(&data), Some(true));
+        assert_eq!(chromium_line_copy(&data[..data.len() - 1]), None);
+        assert_eq!(chromium_line_copy(&pickle(&[("other", json)])), Some(false));
+        assert_eq!(
+            chromium_line_copy(&pickle(&[(
+                "vscode-editor-data",
+                r#"{"isFromEmptySelection":false}"#
+            )])),
+            Some(false)
+        );
+        assert_eq!(
+            chromium_line_copy(&pickle(&[("vscode-editor-data", "invalid")])),
+            None
+        );
+    }
+
+    #[test]
     fn overlapping_temporary_writes_restore_the_original_clipboard() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             // Include two formats so a text-only restore also fails this test.
@@ -406,56 +707,113 @@ mod tests {
     }
 
     #[test]
-    fn queued_auto_copy_rechecks_the_window_and_blacklist_before_clearing() {
+    fn window_and_website_changes_are_checked_at_send_and_reply() {
+        use crate::commands::identifier::check_frontmost_context;
+        use crate::platform::Website;
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let source = SelectionWindow {
                 process: 42,
                 window: 1,
             };
             let sibling = SelectionWindow {
-                process: 42,
                 window: 2,
+                ..source
             };
             let other_app = SelectionWindow {
                 process: 43,
                 window: 1,
             };
-            for (window, blocked, expected) in [
-                (Some(source), Some(false), true),
-                (Some(sibling), Some(false), false),
-                (Some(other_app), Some(false), false),
-                (Some(source), Some(true), false), // blacklisted tab in the same window
+            let rules = ["https://blocked.example/*".into()];
+            let allowed_url = Some("https://allowed.example/");
+            for (window, url, allowed) in [
+                (Some(source), allowed_url, true),
+                (Some(sibling), allowed_url, false),
+                (Some(other_app), allowed_url, false),
+                (Some(source), Some("https://blocked.example/new-tab"), false),
                 (Some(source), None, false),
-                (None, Some(false), false),
+                (None, allowed_url, false),
             ] {
-                let focused = Cell::new(Some(source));
-                let blacklist = Cell::new(Some(false));
-                let clipboard = Cell::new("original");
-                let held = CLIPBOARD_TRANSACTION.lock().await;
-                let mut copy = std::pin::pin!(clipboard_transaction(
-                    || Ok(
-                        source_allows_copy(source, || blacklist.get(), || focused.get())
-                            .then(|| clipboard.replace(""))
-                    ),
-                    || async {
-                        clipboard.set("selected");
-                        Ok(true)
-                    },
-                    |_, _| Ok(()),
-                ));
-                poll_fn(|cx| {
-                    assert!(copy.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-                focused.set(window);
-                blacklist.set(blocked);
-                drop(held);
-                assert_eq!(copy.await.unwrap(), expected);
-                assert_eq!(
-                    clipboard.get(),
-                    if expected { "selected" } else { "original" }
-                );
+                for switch_before_send in [true, false] {
+                    let focus = Cell::new(Some(source));
+                    let page = Cell::new(allowed_url);
+                    let valid = || {
+                        source_allows_copy(
+                            source,
+                            || {
+                                Some(
+                                    check_frontmost_context(
+                                        &rules,
+                                        || false,
+                                        || None,
+                                        || Website::browser_document(page.get().map(str::to_owned)),
+                                    )
+                                    .blocked,
+                                )
+                            },
+                            || focus.get(),
+                        )
+                    };
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    let barrier = Cell::new(Some(wait));
+                    let at_barrier = Cell::new(false);
+                    let pause = || async {
+                        let wait = barrier.take().unwrap();
+                        at_barrier.set(true);
+                        wait.await.unwrap();
+                    };
+                    let keys_sent = Cell::new(false);
+                    let clipboard = Cell::new("original");
+                    let mut copy = std::pin::pin!(automatic_copy_transaction(
+                        || Ok(Some((1, clipboard.get()))),
+                        |_| async {
+                            if switch_before_send {
+                                pause().await;
+                            }
+                            let send = valid();
+                            keys_sent.set(send);
+                            Ok(send)
+                        },
+                        |_, backup| async {
+                            if !switch_before_send {
+                                pause().await;
+                            }
+                            clipboard.set("late selection");
+                            match automatic_reply(2, Some(2), true, valid(), false) {
+                                CopyReply::Accept => Ok(clipboard.get().to_owned()),
+                                CopyReply::Restore => {
+                                    clipboard.set(backup);
+                                    Ok(String::new())
+                                }
+                                CopyReply::Ignore => panic!("no intervening manual copy"),
+                            }
+                        },
+                    ));
+                    poll_fn(|cx| {
+                        assert!(copy.as_mut().poll(cx).is_pending());
+                        if at_barrier.get() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    focus.set(window);
+                    page.set(url);
+                    release.send(()).unwrap();
+                    assert_eq!(
+                        copy.await.unwrap(),
+                        if allowed { "late selection" } else { "" }
+                    );
+                    assert_eq!(keys_sent.get(), !switch_before_send || allowed);
+                    assert_eq!(
+                        clipboard.get(),
+                        if allowed {
+                            "late selection"
+                        } else {
+                            "original"
+                        }
+                    );
+                }
             }
         });
     }
@@ -472,38 +830,29 @@ mod tests {
                 },
             );
             let clipboard = Cell::new("original");
-            let mut polls = 0;
-            let result = clipboard_transaction(
-                || {
-                    Ok(Some((
-                        state.borrow().manual_copy_version,
-                        clipboard.replace(""),
-                    )))
-                },
+            let revision = Cell::new(1);
+            let copied = clipboard_transaction(
+                || Ok(Some((state.borrow().manual_copy_version, clipboard.get()))),
                 || async {
-                    // Switch off after sending the shortcut but before the source handles it.
                     state.borrow_mut().setting_changed();
-                    let text = wait_for_copied_text(
-                        100,
-                        || {
-                            polls += 1;
-                            if polls == 3 {
-                                clipboard.set("late selection");
-                            }
-                            Ok(clipboard.get().to_owned())
-                        },
-                        || guard.matches(&state.borrow()),
-                    )
-                    .await;
-                    Ok(text)
+                    assert_eq!(clipboard.get(), "original");
+                    tokio::task::yield_now().await;
+                    revision.set(2);
+                    clipboard.set("late selection");
+                    read_changed_text(1, || Some(revision.get()), || Ok(Some(clipboard.get())))
                 },
-                |(version, backup), result| {
-                    assert_eq!(clipboard.get(), "late selection");
-                    if state.borrow().should_restore(
-                        version,
-                        guard,
-                        result.as_ref().is_ok_and(|s| !s.is_empty()),
-                    ) {
+                |(manual, backup), reply| {
+                    let (observed, _) = reply.as_ref().unwrap().unwrap();
+                    let state = state.borrow();
+                    let action = automatic_reply(
+                        observed,
+                        Some(revision.get()),
+                        state.manual_copy_unchanged(manual),
+                        guard.matches(&state),
+                        false,
+                    );
+                    assert_eq!(action, CopyReply::Restore);
+                    if action == CopyReply::Restore {
                         clipboard.set(backup);
                     }
                     Ok(())
@@ -511,7 +860,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(result.is_empty());
+            assert_eq!(copied, Some((2, "late selection")));
             assert_eq!(clipboard.get(), "original");
         });
     }
@@ -533,7 +882,7 @@ mod tests {
                 .await;
                 assert_eq!(text, "keyboard selection");
                 assert!(
-                    !state.should_restore(version, guard, false),
+                    !state.manual_copy_unchanged(version),
                     "keep the user's copy"
                 );
             }

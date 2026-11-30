@@ -203,8 +203,12 @@ pub(crate) fn windows_copy_key(ctrl_c: bool) -> Key {
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn available_windows_copy_chord(
     prefer_c: bool,
+    modifier_down: bool,
     registered: impl Fn(bool) -> bool,
 ) -> Option<bool> {
+    if modifier_down {
+        return None;
+    }
     [prefer_c, !prefer_c]
         .into_iter()
         .find(|&ctrl_c| !registered(ctrl_c))
@@ -222,7 +226,11 @@ fn automatic_copy_never_sends_a_registered_windows_hotkey() {
                         registered_insert
                     }
                 };
-                let chord = available_windows_copy_chord(prefer_c, registered);
+                assert_eq!(
+                    available_windows_copy_chord(prefer_c, true, registered),
+                    None
+                );
+                let chord = available_windows_copy_chord(prefer_c, false, registered);
                 assert_eq!(chord.is_none(), registered_c && registered_insert);
                 if let Some(ctrl_c) = chord {
                     assert!(!registered(ctrl_c));
