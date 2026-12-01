@@ -447,7 +447,8 @@ async fn wait_for_automatic_reply<B: AutomaticBoard>(
 ) -> Result<String, AppError> {
     let deadline = tokio::time::Instant::now() + timeout;
     // The first revision that held a complete reply without text. Text may still
-    // arrive, but a later revision belongs to another writer and is never rolled back.
+    // arrive. After a cancellation, a later revision belongs to another writer and is
+    // never rolled back.
     let mut partial = None;
     loop {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -594,8 +595,10 @@ fn automatic_reply(
         CopyReply::Ignore
     } else if source_allowed && !empty_selection {
         CopyReply::Accept
-    } else if superseded {
-        CopyReply::Ignore // Only the reply already seen can be our Copy's.
+    } else if superseded && !source_allowed {
+        // Once the gesture is cancelled, only the reply already seen can be our Copy's.
+        // A current source may still publish its reply again.
+        CopyReply::Ignore
     } else {
         CopyReply::Restore
     }
@@ -1011,8 +1014,8 @@ mod tests {
             automatic_reply(2, Some(2), false, false, false, false),
             CopyReply::Ignore
         );
-        // A revision after an already seen reply is never rolled back, but the
-        // source's own text may still complete an image reply.
+        // After a cancellation, a revision after an already seen reply is never
+        // rolled back, but the source's own text may still complete an image reply.
         assert_eq!(
             automatic_reply(3, Some(3), true, false, false, true),
             CopyReply::Ignore
@@ -1020,6 +1023,11 @@ mod tests {
         assert_eq!(
             automatic_reply(3, Some(3), true, true, false, true),
             CopyReply::Accept
+        );
+        // A current source that publishes its reply again is still rolled back.
+        assert_eq!(
+            automatic_reply(3, Some(3), true, true, true, true),
+            CopyReply::Restore
         );
     }
 
@@ -1254,6 +1262,20 @@ mod tests {
             let reply = board.write(IMAGE);
             board.observed(reply).await;
             click(&board, source);
+        });
+        assert_eq!(result.unwrap().as_deref(), Some(""));
+        assert_eq!(board.items(), ORIGINAL);
+    }
+
+    #[test]
+    fn a_current_source_that_publishes_its_image_reply_twice_is_still_rolled_back() {
+        let _state = lock_copy_state();
+        let board = FakeBoard::new(ORIGINAL, || true);
+        let guard = gesture(window(1));
+        let result = run_capture(&board, guard, async {
+            let reply = board.write(IMAGE);
+            board.observed(reply).await;
+            board.write(IMAGE); // the same reply under a new revision
         });
         assert_eq!(result.unwrap().as_deref(), Some(""));
         assert_eq!(board.items(), ORIGINAL);
