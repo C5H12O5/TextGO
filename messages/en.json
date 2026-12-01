@@ -255,7 +255,7 @@
   "mouse_settings": "Mouse Settings",
   "text_selection_settings": "Text Selection",
   "copy_on_select": "Copy on Select",
-  "copy_on_select_explain": "Copy selected text to the clipboard when a mouse selection is triggered",
+  "copy_on_select_explain": "Copy text to the clipboard whenever you select it with the mouse",
   "clipboard_fallback": "Clipboard Fallback",
   "clipboard_fallback_explain": "Use clipboard method to get selected text when native API fails",
   "copy_key": "Copy Key Combination",
