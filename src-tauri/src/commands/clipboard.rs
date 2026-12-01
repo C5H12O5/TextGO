@@ -12,6 +12,8 @@ struct CopyState {
     epoch: CopyEpoch,
     setting_version: u32,
     manual_copy_version: u64,
+    // First mouse press during a sent Copy, before any subsequent clipboard write.
+    interrupted_copy: Option<(CopyEpoch, SelectionWindow, u64)>,
     recent_selection: Option<(String, Instant)>,
 }
 
@@ -19,6 +21,7 @@ static COPY_STATE: Mutex<CopyState> = Mutex::new(CopyState {
     epoch: CopyEpoch(0),
     setting_version: 0,
     manual_copy_version: 0,
+    interrupted_copy: None,
     recent_selection: None,
 });
 
@@ -27,6 +30,23 @@ pub(crate) struct CopyEpoch(u32);
 
 impl CopyEpoch {
     pub(crate) fn begin_mouse_selection() -> Option<Self> {
+        Self::advance(None)
+    }
+
+    pub(crate) fn begin_mouse_press() -> Option<Self> {
+        if !COPY_ON_SELECT.load(Ordering::Relaxed) {
+            return None;
+        }
+        let interruption = if super::selection::AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed) {
+            let revision = platform::clipboard_revision();
+            platform::get_selection_window().zip(revision)
+        } else {
+            None
+        };
+        Self::advance(interruption)
+    }
+
+    fn advance(interruption: Option<(SelectionWindow, u64)>) -> Option<Self> {
         if !COPY_ON_SELECT.load(Ordering::Relaxed) {
             return None;
         }
@@ -34,8 +54,7 @@ impl CopyEpoch {
         if !COPY_ON_SELECT.load(Ordering::Relaxed) {
             return None;
         }
-        state.epoch.0 = state.epoch.0.wrapping_add(1);
-        Some(state.epoch)
+        Some(state.advance_gesture(interruption))
     }
 
     #[cfg(test)]
@@ -67,9 +86,6 @@ impl CopyGuard {
         let Self::Automatic(_, source) = self else {
             return true;
         };
-        if !self.is_current() {
-            return false;
-        }
         source_allows_copy(
             source,
             || {
@@ -83,7 +99,7 @@ impl CopyGuard {
     // An ordinary read still returns its selection after a preference change. Only
     // compensation and cached text belong to the setting version that created them.
     pub(crate) fn can_read(self) -> bool {
-        !self.is_automatic() || (self.source_allowed() && self.is_current())
+        !self.is_automatic() || (self.is_current() && self.source_allowed() && self.is_current())
     }
 
     fn matches(self, state: &CopyState) -> bool {
@@ -139,6 +155,40 @@ pub(crate) fn change_copy_on_select(enabled: bool) -> bool {
 }
 
 impl CopyState {
+    fn advance_gesture(&mut self, interruption: Option<(SelectionWindow, u64)>) -> CopyEpoch {
+        if let Some((window, revision)) = interruption {
+            self.interrupted_copy
+                .get_or_insert((self.epoch, window, revision));
+        }
+        self.epoch.0 = self.epoch.0.wrapping_add(1);
+        self.epoch
+    }
+
+    // Once Copy has changed the board and a click cancels the gesture, rollback
+    // can touch only the version present at that click, regardless of its formats.
+    fn reply_selection(
+        &self,
+        guard: CopyGuard,
+        baseline: u64,
+        revision: u64,
+        allowed: bool,
+        content: AutomaticContent,
+    ) -> Option<String> {
+        let CopyGuard::Automatic(epoch, source) = guard else {
+            return None;
+        };
+        let mut restore_non_text = allowed && guard.matches(self);
+        if let Some((interrupted, window, at_click)) = self.interrupted_copy {
+            if interrupted == epoch {
+                if at_click != baseline && at_click != revision {
+                    return None;
+                }
+                restore_non_text |= allowed && source == window && at_click == revision;
+            }
+        }
+        content.selection(restore_non_text)
+    }
+
     fn manual_copy_unchanged(&self, version: u64) -> bool {
         self.manual_copy_version == version
     }
@@ -231,10 +281,11 @@ pub(super) async fn capture_automatic_clipboard<
         || {
             run(move || {
                 let manual = {
-                    let state = COPY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = COPY_STATE.lock().unwrap_or_else(|e| e.into_inner());
                     if !guard.matches(&state) {
                         return Ok(None);
                     }
+                    state.interrupted_copy = None;
                     state.manual_copy_version
                 };
                 let Some(revision) = platform::clipboard_revision() else {
@@ -286,7 +337,8 @@ async fn wait_for_automatic_reply(
         if let Some((revision, content)) = reply {
             return with_copy_state(guard, move |state, _, allowed| {
                 let source_current = allowed && guard.matches(state);
-                let Some(text) = content.selection(source_current) else {
+                let Some(text) = state.reply_selection(guard, baseline, revision, allowed, content)
+                else {
                     return Ok(String::new());
                 };
                 Ok(
@@ -321,11 +373,11 @@ enum AutomaticContent {
 }
 
 impl AutomaticContent {
-    fn selection(self, source_current: bool) -> Option<String> {
+    fn selection(self, restore_non_text: bool) -> Option<String> {
         match self {
             Self::Text(text) => Some(text),
             // A different window may have copied an image of its own.
-            Self::NonText if !source_current => None,
+            Self::NonText if !restore_non_text => None,
             Self::NonText | Self::Empty => Some(String::new()),
         }
     }
@@ -615,6 +667,70 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::{poll_fn, Future};
     use std::task::Poll;
+
+    #[test]
+    fn a_click_after_an_image_reply_only_restores_that_revision() {
+        let source = SelectionWindow {
+            process: 7,
+            window: 1,
+        };
+        let other = SelectionWindow {
+            window: 2,
+            ..source
+        };
+        for (focused_at_click, allowed, reply_revision, manual_copy, expected) in [
+            (source, true, 2, false, CopyReply::Restore),
+            (source, true, 3, false, CopyReply::Ignore), // newer publication after the click
+            (other, true, 2, false, CopyReply::Ignore),  // another window wrote before refocus
+            (source, false, 2, false, CopyReply::Ignore), // window changed or site is blocked
+            (source, true, 2, true, CopyReply::Ignore),
+        ] {
+            let mut state = CopyState::default();
+            let guard = CopyGuard::Automatic(state.epoch, source);
+            let manual = state.manual_copy_version;
+            state.advance_gesture(Some((focused_at_click, 2)));
+            state.advance_gesture(Some((source, 3))); // a second click must not claim a later image
+            if manual_copy {
+                state.manual_copy(true, Instant::now());
+            }
+            assert!(!guard.matches(&state));
+            let result = state
+                .reply_selection(guard, 1, reply_revision, allowed, AutomaticContent::NonText)
+                .map_or(CopyReply::Ignore, |text| {
+                    automatic_reply(
+                        reply_revision,
+                        Some(reply_revision),
+                        state.manual_copy_unchanged(manual),
+                        guard.matches(&state),
+                        text.is_empty(),
+                    )
+                });
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn cancelled_copy_preserves_newer_text_and_mixed_format_revisions() {
+        let source = SelectionWindow {
+            process: 7,
+            window: 1,
+        };
+        let mut state = CopyState::default();
+        let guard = CopyGuard::Automatic(state.epoch, source);
+        state.advance_gesture(Some((source, 2)));
+        for content in [
+            AutomaticContent::Text("caption".into()),
+            AutomaticContent::Empty,
+            AutomaticContent::NonText,
+        ] {
+            assert_eq!(state.reply_selection(guard, 1, 3, true, content), None);
+        }
+        // A click before the first response still permits cleanup of the late Copy.
+        assert_eq!(
+            state.reply_selection(guard, 2, 3, true, AutomaticContent::Text("late".into())),
+            Some("late".into())
+        );
+    }
 
     #[test]
     fn image_only_reply_waits_for_text_before_rolling_back() {
@@ -992,10 +1108,8 @@ mod tests {
     fn fallback_copy_compensation_is_limited_to_its_setting_and_cache_window() {
         let now = Instant::now();
         let mut state = CopyState {
-            epoch: CopyEpoch(0),
-            setting_version: 0,
-            manual_copy_version: 0,
             recent_selection: Some(("  selected  ".into(), now)),
+            ..CopyState::default()
         };
         let ordinary = CopyGuard::Ordinary(state.setting_version);
         let (pending, text) = state

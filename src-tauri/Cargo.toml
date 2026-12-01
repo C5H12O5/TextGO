@@ -65,7 +65,7 @@ rdev = { git = "https://github.com/C5H12O5/rdev", rev = "e1145ce" }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
 objc2 = "0.6.4"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSFilePromiseReceiver", "NSPasteboard", "NSPasteboardItem"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSFilePromiseReceiver", "NSPasteboard", "NSPasteboardItem", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 core-graphics = { version = "0.25.0", features = ["elcapitan"] }
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", rev = "da9c9a8" }

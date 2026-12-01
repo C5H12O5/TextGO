@@ -86,6 +86,28 @@ pub fn get_focus_target() -> Option<FocusTarget> {
     }
 }
 
+pub(crate) struct PressedWindow(isize);
+
+impl PressedWindow {
+    pub(crate) fn id(self) -> Option<isize> {
+        Some(self.0)
+    }
+}
+
+pub(crate) fn mouse_press_window() -> Option<PressedWindow> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT,
+    };
+
+    unsafe {
+        let mut pos = POINT::default();
+        GetCursorPos(&mut pos).ok()?;
+        let window = GetAncestor(WindowFromPoint(pos), GA_ROOT);
+        (!window.is_invalid()).then_some(PressedWindow(window.0 as isize))
+    }
+}
+
 pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
     let window = get_focus_target()?;
     let mut process = 0;

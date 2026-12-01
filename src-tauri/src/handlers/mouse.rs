@@ -90,6 +90,7 @@ static LONG_PRESS_TRIGGERED: AtomicBool = AtomicBool::new(false);
 // mouse event tracking states
 thread_local! {
     static DRAG_START_POS: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
+    static DRAG_PRESS_WINDOW: Cell<Option<platform::PressedWindow>> = const { Cell::new(None) };
     static LAST_CLICK: Cell<Option<Click>> = const { Cell::new(None) };
     static IS_DRAGGING: Cell<bool> = const { Cell::new(false) };
     static IS_VALID_CURSOR: Cell<bool> = const { Cell::new(false) };
@@ -99,6 +100,7 @@ thread_local! {
 
 // thresholds for drag and consecutive click detection
 const MIN_DRAG_DISTANCE: f64 = 8.0;
+const DRAG_SHORTCUT: &str = "MouseClick+MouseMove";
 const MAX_DBCLICK_DISTANCE: f64 = 3.0;
 const MAX_DBCLICK_INTERVAL: Duration = Duration::from_millis(500);
 const DBCLICK_SHORTCUT: &str = "MouseClick+MouseClick";
@@ -118,6 +120,12 @@ pub fn handle_mouse_event(event: Event) {
     }
     // check if shortcut handling is suspended or paused
     if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0 || SHORTCUT_PAUSED.load(Ordering::Relaxed) {
+        if matches!(
+            event.event_type,
+            EventType::ButtonPress(Button::Left) | EventType::ButtonRelease(Button::Left)
+        ) {
+            DRAG_PRESS_WINDOW.set(None);
+        }
         if COPY_ON_SELECT.load(Ordering::Relaxed) || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed) {
             detect_user_copy_operation(&event);
         }
@@ -229,9 +237,14 @@ fn handle_mouse_press() -> Result<(), AppError> {
     // cancel pending double click before fetching selection
     // preserve the click sequence for triple click detection
     cancel_pending_click(false);
-    // A plain destination click can move focus within the same window.
-    CopyEpoch::begin_mouse_selection();
     let pressed_at = Instant::now();
+    let origin = COPY_ON_SELECT
+        .load(Ordering::Relaxed)
+        .then(platform::mouse_press_window)
+        .flatten();
+    // A plain destination click can move focus within the same window.
+    CopyEpoch::begin_mouse_press();
+    DRAG_PRESS_WINDOW.set(origin);
 
     // start tracking potential drag
     let pos = mouse_pos()?;
@@ -351,7 +364,7 @@ fn handle_mouse_release() -> Result<(), AppError> {
 // Consume release state before any fallible store lookup or event delivery.
 fn take_selection_gesture() -> Option<&'static str> {
     if IS_DRAGGING.replace(false) {
-        return Some("MouseClick+MouseMove");
+        return Some(DRAG_SHORTCUT);
     }
     if SHIFT_PRESSED.get() {
         #[cfg(target_os = "macos")]
@@ -478,10 +491,12 @@ fn start_automatic_selection(
     let Some(app) = APP_HANDLE.lock()?.clone() else {
         return Ok(());
     };
-    let Some((source, app_id)) =
-        automatic_gesture_source(platform::get_selection_window(), |source| {
-            get_shortcut_context(&app, shortcut, Some(source))
-        })?
+    let Some((source, app_id)) = automatic_gesture_source(
+        shortcut,
+        DRAG_PRESS_WINDOW.take().and_then(|origin| origin.id()),
+        platform::get_selection_window(),
+        |source| get_shortcut_context(&app, shortcut, Some(source)),
+    )?
     else {
         return Ok(());
     };
@@ -542,6 +557,8 @@ fn start_automatic_selection(
 }
 
 fn automatic_gesture_source(
+    shortcut: &str,
+    pressed: Option<isize>,
     source: Option<platform::SelectionWindow>,
     context: impl FnOnce(
         platform::SelectionWindow,
@@ -550,6 +567,9 @@ fn automatic_gesture_source(
     let Some(source) = source else {
         return Ok(None);
     };
+    if shortcut == DRAG_SHORTCUT && pressed != Some(source.window) {
+        return Ok(None);
+    }
     let context = context(source)?;
     Ok((!context.blocked).then_some((source, context.app_id)))
 }
@@ -746,17 +766,42 @@ mod tests {
     static CLICK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn drag_only_reads_the_window_where_the_button_was_pressed() {
+        let source = platform::SelectionWindow {
+            process: 12,
+            window: 3,
+        };
+        for (pressed, released, accepted) in [
+            (Some(3), Some(source), true),
+            (Some(2), Some(source), false), // same app, another window already has a selection
+            (None, Some(source), false),
+            (Some(3), None, false),
+        ] {
+            let result = automatic_gesture_source(DRAG_SHORTCUT, pressed, released, |_| {
+                assert!(accepted, "unexpected context lookup in the destination");
+                Ok(crate::commands::FrontmostContext {
+                    blocked: false,
+                    app_id: "app".into(),
+                })
+            })
+            .unwrap();
+            assert_eq!(result.is_some(), accepted);
+        }
+    }
+
+    #[test]
     fn only_an_identified_allowed_gesture_can_announce_a_pending_capture() {
         let source = platform::SelectionWindow {
             process: 12,
             window: 3,
         };
         assert_eq!(
-            automatic_gesture_source(None, |_| panic!("no source")).unwrap(),
+            automatic_gesture_source(DBCLICK_SHORTCUT, None, None, |_| panic!("no source"))
+                .unwrap(),
             None
         );
         for blocked in [true, false] {
-            let accepted = automatic_gesture_source(Some(source), |_| {
+            let accepted = automatic_gesture_source(DBCLICK_SHORTCUT, None, Some(source), |_| {
                 Ok(crate::commands::FrontmostContext {
                     blocked,
                     app_id: "app".into(),
@@ -766,7 +811,10 @@ mod tests {
             assert_eq!(accepted, (!blocked).then_some((source, "app".into())));
         }
         assert!(
-            automatic_gesture_source(Some(source), |_| Err("store unavailable".into())).is_err()
+            automatic_gesture_source(DBCLICK_SHORTCUT, None, Some(source), |_| Err(
+                "store unavailable".into()
+            ))
+            .is_err()
         );
     }
 

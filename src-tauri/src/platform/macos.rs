@@ -293,6 +293,71 @@ pub fn get_focus_target() -> Option<FocusTarget> {
     get_frontmost_app_pid()
 }
 
+/// WindowServer reports windows in front-to-back order, including mouse-transparent panels.
+fn windows_at_point(x: f64, y: f64) -> Option<Vec<isize>> {
+    use core_foundation::{dictionary::CFDictionary, number::CFNumber};
+    use core_graphics::{geometry::CGRect, window::*};
+
+    let windows = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)?;
+    let mut hits = Vec::new();
+    for item in windows.iter() {
+        let info = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule((*item).cast()) };
+        let attr = |key| info.find(unsafe { CFString::wrap_under_get_rule(key) });
+        let bounds = attr(unsafe { kCGWindowBounds })?.downcast::<CFDictionary>()?;
+        let rect = CGRect::from_dict_representation(&bounds)?;
+        if x >= rect.origin.x
+            && x < rect.origin.x + rect.size.width
+            && y >= rect.origin.y
+            && y < rect.origin.y + rect.size.height
+        {
+            hits.push(
+                attr(unsafe { kCGWindowNumber })?
+                    .downcast::<CFNumber>()?
+                    .to_i64()? as isize,
+            );
+        }
+    }
+    Some(hits)
+}
+
+pub(crate) struct PressedWindow(std::sync::mpsc::Receiver<isize>);
+
+impl PressedWindow {
+    pub(crate) fn id(self) -> Option<isize> {
+        self.0.try_recv().ok()
+    }
+}
+
+pub(crate) fn mouse_press_window() -> Option<PressedWindow> {
+    use core_graphics::display::CGDisplay;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSEvent, NSWindow};
+
+    let point = NSEvent::mouseLocation();
+    let y = CGDisplay::main().bounds().size.height - point.y;
+    let at_press = windows_at_point(point.x, y)?;
+    let app = crate::APP_HANDLE.lock().ok()?.clone()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let window = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm);
+        let Some(index) = at_press.iter().position(|&id| id == window) else {
+            return;
+        };
+        // Hit-testing accounts for transparent panels. Trust it only if the windows
+        // covering the press through the hit window are still in their original order.
+        if index == 0
+            || windows_at_point(point.x, y).is_some_and(|now| now.starts_with(&at_press[..=index]))
+        {
+            let _ = tx.send(window);
+        }
+    })
+    .ok()?;
+    Some(PressedWindow(rx))
+}
+
 pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
     use core_foundation::{dictionary::CFDictionary, number::CFNumber};
     use core_graphics::window::*;
