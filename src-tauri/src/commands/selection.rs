@@ -29,19 +29,24 @@ fn native_result(text: Option<String>, automatic: bool) -> Option<String> {
 #[tauri::command]
 pub async fn get_selection(app: AppHandle, mouse: Option<bool>) -> Result<String, AppError> {
     let mouse = mouse.unwrap_or(false);
-    read_selection(app, mouse, CopyGuard::ordinary()).await
+    // An ordinary read always has its clipboard fallback.
+    Ok(read_selection(app, mouse, CopyGuard::ordinary())
+        .await?
+        .unwrap_or_default())
 }
 
+/// Returns `None` when an automatic capture cannot back up the clipboard. Its caller
+/// then lets the frontend read the selection as it does with the feature off.
 pub(crate) async fn read_selection(
     app: AppHandle,
     mouse: bool,
     guard: CopyGuard,
-) -> Result<String, AppError> {
+) -> Result<Option<String>, AppError> {
     // Ordinary reads keep the existing suspension. An automatic read must still see
     // the physical third click while a double-click copy is being processed.
     let _guard = (!guard.is_automatic()).then(ShortcutHandlerGuard::suspend);
     if !guard.can_read() {
-        return Ok(String::new());
+        return Ok(Some(String::new()));
     }
 
     // try using platform native API to get selected text first
@@ -55,13 +60,13 @@ pub(crate) async fn read_selection(
                 .update_clipboard(move |clipboard| Ok(clipboard.set_text(selected)?))
                 .await
             {
-                Ok(false) => return Ok(String::new()),
+                Ok(false) => return Ok(Some(String::new())),
                 Err(e) => warn!("Failed to copy selected text to clipboard: {e}"),
                 Ok(true) => (),
             }
         }
 
-        return Ok(text);
+        return Ok(Some(text));
     }
 
     // if force get selection is disabled, skip clipboard fallback
@@ -71,8 +76,10 @@ pub(crate) async fn read_selection(
 
     // if native API fails, fall back to clipboard method
     warn!("Failed to get selection natively, fallback to clipboard method");
-    let text = get_selection_fallback(app, mouse, guard).await?;
-    Ok(confirmed_fallback(text, || guard.can_read()))
+    let Some(text) = get_selection_fallback(app, mouse, guard).await? else {
+        return Ok(None);
+    };
+    Ok(Some(confirmed_fallback(text, || guard.can_read())))
 }
 
 fn confirmed_fallback(text: String, source_allowed: impl FnOnce() -> bool) -> String {
@@ -88,7 +95,7 @@ async fn get_selection_fallback(
     app: AppHandle,
     mouse: bool,
     guard: CopyGuard,
-) -> Result<String, AppError> {
+) -> Result<Option<String>, AppError> {
     guard.cache_selection(None);
     if let CopyGuard::Automatic(_, source) = guard {
         // A normal Shift+click often releases Shift just after mouse-up. Give it
@@ -103,13 +110,10 @@ async fn get_selection_fallback(
         return capture_automatic_clipboard(
             guard,
             Duration::from_millis(COPY_TIMEOUT_MS),
-            move |revision| async move {
+            move |allowed| async move {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 app.run_on_main_thread(move || {
-                    let sent = platform::send_automatic_copy(source, || {
-                        guard.can_read() && platform::clipboard_revision() == Some(revision)
-                    });
-                    let _ = sender.send(sent);
+                    let _ = sender.send(platform::send_automatic_copy(source, allowed));
                 })?;
                 receiver.await.map_err(|error| error.to_string())?
             },
@@ -147,6 +151,7 @@ async fn get_selection_fallback(
         Ok(selected_text)
     })
     .await
+    .map(Some)
 }
 
 // A sent system shortcut cannot be recalled. Keep the backup until the target

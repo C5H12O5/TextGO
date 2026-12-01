@@ -99,7 +99,12 @@ impl CopyGuard {
     // An ordinary read still returns its selection after a preference change. Only
     // compensation and cached text belong to the setting version that created them.
     pub(crate) fn can_read(self) -> bool {
-        !self.is_automatic() || (self.is_current() && self.source_allowed() && self.is_current())
+        self.can_read_on(&SystemBoard)
+    }
+
+    fn can_read_on(self, board: &impl AutomaticBoard) -> bool {
+        !self.is_automatic()
+            || (self.is_current() && board.source_allowed(self) && self.is_current())
     }
 
     fn matches(self, state: &CopyState) -> bool {
@@ -177,14 +182,16 @@ impl CopyState {
         let CopyGuard::Automatic(epoch, source) = guard else {
             return None;
         };
-        let mut restore_non_text = allowed && guard.matches(self);
-        if let Some((interrupted, window, at_click)) = self.interrupted_copy {
-            if interrupted == epoch {
-                if at_click != baseline && at_click != revision {
-                    return None;
-                }
-                restore_non_text |= allowed && source == window && at_click == revision;
+        let interrupted = self.interrupted_copy.filter(|&(at, ..)| at == epoch);
+        // Without a click, only a preference change or a manual copy (which is never
+        // rolled back) cancels the gesture. A non-text reply from the still-focused
+        // source is then the answer to our Copy, just like text.
+        let mut restore_non_text = allowed && (guard.matches(self) || interrupted.is_none());
+        if let Some((_, window, at_click)) = interrupted {
+            if at_click != baseline && at_click != revision {
+                return None;
             }
+            restore_non_text |= allowed && source == window && at_click == revision;
         }
         content.selection(restore_non_text)
     }
@@ -268,96 +275,231 @@ pub async fn clear_clipboard() -> Result<(), AppError> {
     run(|| Ok(CLIPBOARD.lock()?.as_ref()?.clear()?))
 }
 
-/// Automatic capture leaves existing formats available to Paste while the target
-/// processes Copy. A revision change also detects copying the same text twice.
-pub(super) async fn capture_automatic_clipboard<
-    F: std::future::Future<Output = Result<bool, AppError>>,
->(
-    guard: CopyGuard,
-    timeout: Duration,
-    send: impl FnOnce(u64) -> F,
-) -> Result<String, AppError> {
-    automatic_copy_transaction(
-        || {
-            run(move || {
-                let manual = {
-                    let mut state = COPY_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    if !guard.matches(&state) {
-                        return Ok(None);
-                    }
-                    state.interrupted_copy = None;
-                    state.manual_copy_version
-                };
-                let Some(revision) = platform::clipboard_revision() else {
-                    return Ok(None);
-                };
-                let Some(contents) = platform::AutomaticClipboardSnapshot::capture() else {
-                    return Ok(None);
-                };
-                Ok((platform::clipboard_revision() == Some(revision))
-                    .then_some((revision, (manual, contents))))
-            })
-        },
-        send,
-        |baseline, (manual, contents)| {
-            wait_for_automatic_reply(guard, timeout, baseline, manual, contents)
-        },
-    )
-    .await
+/// Clipboard and focus access for an automatic copy. Production uses the system
+/// board; tests drive the same transaction with a board whose writers they control.
+trait AutomaticBoard: Clone + Send + 'static {
+    /// Handle available while the board is held.
+    type Board;
+    type Snapshot: Send + 'static;
+
+    /// Run native clipboard work where the platform requires it.
+    fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError>;
+    /// Hold the board for one step. Callers lock it before `COPY_STATE`.
+    fn hold<T>(
+        &self,
+        work: impl FnOnce(&Self::Board) -> Result<T, AppError>,
+    ) -> Result<T, AppError>;
+    fn revision(&self) -> Option<u64>;
+    fn snapshot(&self) -> Option<Self::Snapshot>;
+    fn observe(board: &Self::Board, expired: bool) -> Result<Observed, AppError>;
+    fn restore(snapshot: Self::Snapshot, revision: u64) -> Result<(), AppError>;
+    fn source_allowed(&self, guard: CopyGuard) -> bool;
 }
 
-async fn wait_for_automatic_reply(
+#[derive(Clone, Copy)]
+struct SystemBoard;
+
+impl AutomaticBoard for SystemBoard {
+    type Board = ClipboardContext;
+    type Snapshot = platform::AutomaticClipboardSnapshot;
+
+    fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        run(work)
+    }
+
+    fn hold<T>(
+        &self,
+        work: impl FnOnce(&ClipboardContext) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let clipboard = CLIPBOARD.lock()?;
+        work(clipboard.as_ref()?)
+    }
+
+    fn revision(&self) -> Option<u64> {
+        platform::clipboard_revision()
+    }
+
+    fn snapshot(&self) -> Option<Self::Snapshot> {
+        platform::AutomaticClipboardSnapshot::capture()
+    }
+
+    fn observe(clipboard: &ClipboardContext, expired: bool) -> Result<Observed, AppError> {
+        read_automatic_content(
+            clipboard.get_text().ok(),
+            expired,
+            || is_line_copy(clipboard),
+            || {
+                Ok((
+                    clipboard.available_formats()?.is_empty(),
+                    clipboard.has(ContentFormat::Text),
+                ))
+            },
+        )
+    }
+
+    fn restore(snapshot: Self::Snapshot, revision: u64) -> Result<(), AppError> {
+        snapshot.restore(revision)
+    }
+
+    fn source_allowed(&self, guard: CopyGuard) -> bool {
+        guard.source_allowed()
+    }
+}
+
+/// Automatic capture leaves existing formats available to Paste while the target
+/// processes Copy. A revision change also detects copying the same text twice.
+///
+/// Returns `None` when the clipboard cannot be backed up. No Copy is sent then, and
+/// the caller lets the frontend read the selection as it does with the feature off.
+pub(super) async fn capture_automatic_clipboard<F>(
+    guard: CopyGuard,
+    timeout: Duration,
+    send: impl FnOnce(Box<dyn FnOnce() -> bool + Send>) -> F,
+) -> Result<Option<String>, AppError>
+where
+    F: std::future::Future<Output = Result<bool, AppError>>,
+{
+    automatic_capture(SystemBoard, guard, timeout, send).await
+}
+
+enum Backup<S> {
+    Cancelled,
+    Unavailable,
+    Ready {
+        baseline: u64,
+        manual: u64,
+        contents: S,
+    },
+}
+
+// No clipboard write occurs during the snapshot. `send` receives the final source
+// check, which the platform runs after any wait for the input lock.
+async fn automatic_capture<B: AutomaticBoard, F>(
+    board: B,
+    guard: CopyGuard,
+    timeout: Duration,
+    send: impl FnOnce(Box<dyn FnOnce() -> bool + Send>) -> F,
+) -> Result<Option<String>, AppError>
+where
+    F: std::future::Future<Output = Result<bool, AppError>>,
+{
+    let _transaction = CLIPBOARD_TRANSACTION.lock().await;
+    let reader = board.clone();
+    let backup = board.run(move || {
+        let manual = {
+            let mut state = COPY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.matches(&state) {
+                return Ok(Backup::Cancelled);
+            }
+            state.interrupted_copy = None;
+            state.manual_copy_version
+        };
+        let Some(baseline) = reader.revision() else {
+            return Ok(Backup::Unavailable);
+        };
+        let Some(contents) = reader.snapshot() else {
+            return Ok(Backup::Unavailable);
+        };
+        // Another writer changed the board while it was being copied.
+        if reader.revision() != Some(baseline) {
+            return Ok(Backup::Unavailable);
+        }
+        Ok(Backup::Ready {
+            baseline,
+            manual,
+            contents,
+        })
+    })?;
+    let (baseline, manual, contents) = match backup {
+        Backup::Cancelled => return Ok(Some(String::new())),
+        Backup::Unavailable => return Ok(None),
+        Backup::Ready {
+            baseline,
+            manual,
+            contents,
+        } => (baseline, manual, contents),
+    };
+    let _keys = super::selection::AutomaticCopyKeys::start();
+    let source = board.clone();
+    let allowed =
+        Box::new(move || guard.can_read_on(&source) && source.revision() == Some(baseline));
+    if !send(allowed).await? {
+        return Ok(Some(String::new()));
+    }
+    wait_for_automatic_reply(board, guard, timeout, baseline, manual, contents)
+        .await
+        .map(Some)
+}
+
+async fn wait_for_automatic_reply<B: AutomaticBoard>(
+    board: B,
     guard: CopyGuard,
     timeout: Duration,
     baseline: u64,
     manual: u64,
-    contents: platform::AutomaticClipboardSnapshot,
+    contents: B::Snapshot,
 ) -> Result<String, AppError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    // The first revision that held a complete reply without text. Text may still
+    // arrive, but a later revision belongs to another writer and is never rolled back.
+    let mut partial = None;
     loop {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let expired = tokio::time::Instant::now() >= deadline;
-        let reply = run(move || {
-            read_changed_text(baseline, platform::clipboard_revision, || {
-                let clipboard = CLIPBOARD.lock()?;
-                let clipboard = clipboard.as_ref()?;
-                read_automatic_content(
-                    clipboard.get_text().ok(),
-                    expired,
-                    || is_line_copy(clipboard),
-                    || {
-                        Ok((
-                            clipboard.available_formats()?.is_empty(),
-                            clipboard.has(ContentFormat::Text),
-                        ))
-                    },
+        let reader = board.clone();
+        let reply = board.run(move || {
+            reader.hold(|clipboard| {
+                read_changed_text(
+                    baseline,
+                    || reader.revision(),
+                    || B::observe(clipboard, expired).map(Some),
                 )
             })
         })?;
-        if let Some((revision, content)) = reply {
-            return with_copy_state(guard, move |state, _, allowed| {
-                let source_current = allowed && guard.matches(state);
-                let Some(text) = state.reply_selection(guard, baseline, revision, allowed, content)
-                else {
-                    return Ok(String::new());
-                };
-                Ok(
-                    match automatic_reply(
-                        revision,
-                        platform::clipboard_revision(),
-                        state.manual_copy_unchanged(manual),
-                        source_current,
-                        text.is_empty(),
-                    ) {
-                        CopyReply::Accept => text,
-                        CopyReply::Ignore => String::new(),
-                        CopyReply::Restore => {
-                            contents.restore(revision)?;
-                            String::new()
-                        }
-                    },
-                )
-            });
+        match reply {
+            Some((revision, Observed::Partial)) => {
+                partial.get_or_insert(revision);
+            }
+            Some((revision, Observed::Final(content))) => {
+                let superseded = partial.is_some_and(|first| first != revision);
+                let decider = board.clone();
+                return board.run(move || {
+                    let allowed = decider.source_allowed(guard);
+                    decider.hold(|_| {
+                        let state = COPY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        let source_current = allowed && guard.matches(&state);
+                        let Some(text) =
+                            state.reply_selection(guard, baseline, revision, allowed, content)
+                        else {
+                            return Ok(String::new());
+                        };
+                        Ok(
+                            match automatic_reply(
+                                revision,
+                                decider.revision(),
+                                state.manual_copy_unchanged(manual),
+                                source_current,
+                                text.is_empty(),
+                                superseded,
+                            ) {
+                                CopyReply::Accept => text,
+                                CopyReply::Ignore => String::new(),
+                                CopyReply::Restore => {
+                                    B::restore(contents, revision)?;
+                                    String::new()
+                                }
+                            },
+                        )
+                    })
+                });
+            }
+            Some((_, Observed::Waiting)) | None => (),
         }
         if expired {
             return Ok(String::new());
@@ -383,56 +525,54 @@ impl AutomaticContent {
     }
 }
 
+/// A changed board as seen by one consistent read.
+#[derive(Debug, PartialEq, Eq)]
+enum Observed {
+    /// An empty board before the timeout, or text that cannot be read.
+    Waiting,
+    /// A written reply without text. Text may still follow before the timeout.
+    Partial,
+    Final(AutomaticContent),
+}
+
 fn read_automatic_content(
     text: Option<String>,
     expired: bool,
     is_line_copy: impl FnOnce() -> bool,
     formats: impl FnOnce() -> Result<(bool, bool), AppError>,
-) -> Result<Option<AutomaticContent>, AppError> {
+) -> Result<Observed, AppError> {
     if let Some(text) = text {
         if !text.is_empty() {
-            return Ok(Some(if is_line_copy() {
+            return Ok(Observed::Final(if is_line_copy() {
                 AutomaticContent::Empty
             } else {
                 AutomaticContent::Text(text)
             }));
         }
-        return Ok(expired.then_some(AutomaticContent::Empty));
+        return Ok(if expired {
+            Observed::Final(AutomaticContent::Empty)
+        } else {
+            Observed::Waiting
+        });
     }
     // A target can publish an image or clear the board before adding its text.
-    if !expired {
-        return Ok(None);
-    }
-    let (empty, has_text) = formats()?;
-    Ok(if empty {
-        Some(AutomaticContent::Empty)
-    } else if has_text {
-        None // An unreadable text representation is not a confirmed non-text reply.
-    } else {
-        Some(AutomaticContent::NonText)
-    })
-}
-
-// No clipboard write occurs during the snapshot. The platform validates the
-// source inside send, after any time spent waiting for the transaction or input lock.
-async fn automatic_copy_transaction<B, S, R>(
-    snapshot: impl FnOnce() -> Result<Option<(u64, B)>, AppError>,
-    send: impl FnOnce(u64) -> S,
-    receive: impl FnOnce(u64, B) -> R,
-) -> Result<String, AppError>
-where
-    S: std::future::Future<Output = Result<bool, AppError>>,
-    R: std::future::Future<Output = Result<String, AppError>>,
-{
-    let _transaction = CLIPBOARD_TRANSACTION.lock().await;
-    let Some((baseline, backup)) = snapshot()? else {
-        return Ok(String::new());
+    let (empty, has_text) = match formats() {
+        Ok(formats) => formats,
+        // Another process may still hold the board open while it writes.
+        Err(_) if !expired => return Ok(Observed::Waiting),
+        Err(error) => return Err(error),
     };
-    let _keys = super::selection::AutomaticCopyKeys::start();
-    if !send(baseline).await? {
-        return Ok(String::new());
-    }
-    receive(baseline, backup).await
+    Ok(if has_text {
+        Observed::Waiting // An unreadable text representation is not a confirmed non-text reply.
+    } else if empty && expired {
+        Observed::Final(AutomaticContent::Empty)
+    } else if empty {
+        Observed::Waiting
+    } else if expired {
+        Observed::Final(AutomaticContent::NonText)
+    } else {
+        Observed::Partial
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -448,11 +588,14 @@ fn automatic_reply(
     same_manual_copy: bool,
     source_allowed: bool,
     empty_selection: bool,
+    superseded: bool,
 ) -> CopyReply {
     if current != Some(observed) || !same_manual_copy {
         CopyReply::Ignore
     } else if source_allowed && !empty_selection {
         CopyReply::Accept
+    } else if superseded {
+        CopyReply::Ignore // Only the reply already seen can be our Copy's.
     } else {
         CopyReply::Restore
     }
@@ -659,6 +802,10 @@ where
     }
 }
 
+/// Serializes tests that change the process-wide copy state or setting.
+#[cfg(test)]
+pub(crate) static COPY_STATE_TEST: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +813,7 @@ mod tests {
     use crate::commands::selection::wait_for_copied_text;
     use std::cell::{Cell, RefCell};
     use std::future::{poll_fn, Future};
+    use std::sync::Arc;
     use std::task::Poll;
 
     #[test]
@@ -703,6 +851,7 @@ mod tests {
                         state.manual_copy_unchanged(manual),
                         guard.matches(&state),
                         text.is_empty(),
+                        false,
                     )
                 });
             assert_eq!(result, expected);
@@ -738,10 +887,13 @@ mod tests {
             read_automatic_content(None, expired, || panic!("no text"), || Ok((false, false)))
                 .unwrap()
         };
-        assert_eq!(image(false), None);
-        assert_eq!(image(true), Some(AutomaticContent::NonText));
-        assert_eq!(image(true).unwrap().selection(true), Some(String::new()));
-        assert_eq!(image(true).unwrap().selection(false), None);
+        assert_eq!(image(false), Observed::Partial);
+        assert_eq!(image(true), Observed::Final(AutomaticContent::NonText));
+        assert_eq!(
+            AutomaticContent::NonText.selection(true),
+            Some(String::new())
+        );
+        assert_eq!(AutomaticContent::NonText.selection(false), None);
         assert_eq!(
             read_automatic_content(
                 Some("late text".into()),
@@ -750,30 +902,57 @@ mod tests {
                 || panic!("text is available")
             )
             .unwrap(),
-            Some(AutomaticContent::Text("late text".into())),
+            Observed::Final(AutomaticContent::Text("late text".into())),
         );
         assert_eq!(
             read_automatic_content(None, true, || false, || Ok((false, true))).unwrap(),
-            None
+            Observed::Waiting
         );
         assert_eq!(
             read_automatic_content(None, true, || false, || Ok((true, false))).unwrap(),
-            Some(AutomaticContent::Empty)
+            Observed::Final(AutomaticContent::Empty)
         );
+        // A writer that still holds the board open is not an error until the timeout.
+        let busy = |expired| {
+            read_automatic_content(None, expired, || false, || Err("board is open".into()))
+        };
+        assert_eq!(busy(false).unwrap(), Observed::Waiting);
+        assert!(busy(true).is_err());
     }
 
     #[test]
-    fn incomplete_automatic_backup_never_sends_copy() {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let result = automatic_copy_transaction(
-                || Ok(None::<(u64, ())>),
-                |_| async { panic!("sent Copy despite an unrepresentable clipboard format") },
-                |_, _| async { panic!("waited for a copy that was never sent") },
-            )
-            .await
-            .unwrap();
-            assert!(result.is_empty());
-        });
+    fn a_superseded_gesture_never_backs_up_or_sends_copy() {
+        let _state = lock_copy_state();
+        let source = window(1);
+        let board = FakeBoard::new(ORIGINAL, || true);
+        let stale = gesture(source);
+        let _newer = gesture(source);
+        let result = block_on(automatic_capture(
+            board.clone(),
+            stale,
+            TIMEOUT,
+            |_| async { panic!("sent Copy for a superseded gesture") },
+        ));
+        assert_eq!(result.unwrap().as_deref(), Some(""));
+        assert_eq!(board.items(), ORIGINAL);
+    }
+
+    #[test]
+    fn a_board_that_cannot_be_backed_up_never_sends_copy_and_reports_the_capture_unavailable() {
+        let _state = lock_copy_state();
+        let source = window(1);
+        for failure in [BackupMode::Refused, BackupMode::ChangedDuringCopy] {
+            let board = FakeBoard::new(ORIGINAL, || true).with_backup(failure);
+            let guard = gesture(source);
+            let result = block_on(automatic_capture(
+                board.clone(),
+                guard,
+                TIMEOUT,
+                |_| async { panic!("sent Copy without a complete backup") },
+            ));
+            assert_eq!(result.unwrap(), None);
+            assert_eq!(board.items(), board.expected_after_backup());
+        }
     }
 
     #[test]
@@ -811,26 +990,36 @@ mod tests {
     #[test]
     fn automatic_copy_restores_only_its_own_stale_or_whole_line_reply() {
         assert_eq!(
-            automatic_reply(2, Some(2), true, true, false),
+            automatic_reply(2, Some(2), true, true, false, false),
             CopyReply::Accept
         );
         assert_eq!(
-            automatic_reply(2, Some(2), true, false, false),
+            automatic_reply(2, Some(2), true, false, false, false),
             CopyReply::Restore
         );
         assert_eq!(
-            automatic_reply(2, Some(2), true, true, true),
+            automatic_reply(2, Some(2), true, true, true, false),
             CopyReply::Restore
         );
         for current in [Some(3), None] {
             assert_eq!(
-                automatic_reply(2, current, true, false, true),
+                automatic_reply(2, current, true, false, true, false),
                 CopyReply::Ignore
             );
         }
         assert_eq!(
-            automatic_reply(2, Some(2), false, false, false),
+            automatic_reply(2, Some(2), false, false, false, false),
             CopyReply::Ignore
+        );
+        // A revision after an already seen reply is never rolled back, but the
+        // source's own text may still complete an image reply.
+        assert_eq!(
+            automatic_reply(3, Some(3), true, false, false, true),
+            CopyReply::Ignore
+        );
+        assert_eq!(
+            automatic_reply(3, Some(3), true, true, false, true),
+            CopyReply::Accept
         );
     }
 
@@ -925,159 +1114,149 @@ mod tests {
     fn window_and_website_changes_are_checked_at_send_and_reply() {
         use crate::commands::identifier::check_frontmost_context;
         use crate::platform::Website;
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let source = SelectionWindow {
-                process: 42,
-                window: 1,
-            };
-            let sibling = SelectionWindow {
-                window: 2,
-                ..source
-            };
-            let other_app = SelectionWindow {
-                process: 43,
-                window: 1,
-            };
-            let rules = ["https://blocked.example/*".into()];
-            let allowed_url = Some("https://allowed.example/");
-            for (window, url, allowed) in [
-                (Some(source), allowed_url, true),
-                (Some(sibling), allowed_url, false),
-                (Some(other_app), allowed_url, false),
-                (Some(source), Some("https://blocked.example/new-tab"), false),
-                (Some(source), None, false),
-                (None, allowed_url, false),
-            ] {
-                for switch_before_send in [true, false] {
-                    let focus = Cell::new(Some(source));
-                    let page = Cell::new(allowed_url);
-                    let valid = || {
+        let _state = lock_copy_state();
+        let source = window(1);
+        let sibling = window(2);
+        let other_app = SelectionWindow {
+            process: 43,
+            window: 1,
+        };
+        for (switch_to, url, allowed) in [
+            (Some(source), ALLOWED_PAGE, true),
+            (Some(sibling), ALLOWED_PAGE, false),
+            (Some(other_app), ALLOWED_PAGE, false),
+            (Some(source), Some("https://blocked.example/new-tab"), false),
+            (Some(source), None, false),
+            (None, ALLOWED_PAGE, false),
+        ] {
+            for switch_before_send in [true, false] {
+                let focus = Arc::new(Mutex::new(Some(source)));
+                let page = Arc::new(Mutex::new(ALLOWED_PAGE));
+                let board = FakeBoard::new(ORIGINAL, {
+                    let (focus, page) = (focus.clone(), page.clone());
+                    move || {
                         source_allows_copy(
                             source,
                             || {
-                                Some(
-                                    check_frontmost_context(
-                                        &rules,
-                                        || false,
-                                        || None,
-                                        || Website::browser_document(page.get().map(str::to_owned)),
-                                    )
-                                    .blocked,
-                                )
+                                let page = page.lock().unwrap().map(str::to_owned);
+                                let rules = ["https://blocked.example/*".to_owned()];
+                                let context = check_frontmost_context(
+                                    &rules,
+                                    || false,
+                                    || None,
+                                    || Website::browser_document(page),
+                                );
+                                Some(context.blocked)
                             },
-                            || focus.get(),
+                            || *focus.lock().unwrap(),
                         )
-                    };
-                    let (release, wait) = tokio::sync::oneshot::channel();
-                    let barrier = Cell::new(Some(wait));
-                    let at_barrier = Cell::new(false);
-                    let pause = || async {
-                        let wait = barrier.take().unwrap();
-                        at_barrier.set(true);
-                        wait.await.unwrap();
-                    };
-                    let keys_sent = Cell::new(false);
-                    let clipboard = Cell::new("original");
-                    let mut copy = std::pin::pin!(automatic_copy_transaction(
-                        || Ok(Some((1, clipboard.get()))),
-                        |_| async {
-                            if switch_before_send {
-                                pause().await;
-                            }
-                            let send = valid();
-                            keys_sent.set(send);
-                            Ok(send)
-                        },
-                        |_, backup| async {
+                    }
+                });
+                let switch = || {
+                    *focus.lock().unwrap() = switch_to;
+                    *page.lock().unwrap() = url;
+                };
+                let guard = gesture(source);
+                let keys_sent = Cell::new(false);
+                let (sent, copy_sent) = tokio::sync::oneshot::channel();
+                let result = block_on(async {
+                    let capture = automatic_capture(board.clone(), guard, TIMEOUT, |allowed| {
+                        if switch_before_send {
+                            switch();
+                        }
+                        let send = allowed();
+                        keys_sent.set(send);
+                        let _ = sent.send(send);
+                        async move { Ok(send) }
+                    });
+                    let source_app = async {
+                        if copy_sent.await.unwrap() {
                             if !switch_before_send {
-                                pause().await;
+                                switch();
                             }
-                            clipboard.set("late selection");
-                            match automatic_reply(2, Some(2), true, valid(), false) {
-                                CopyReply::Accept => Ok(clipboard.get().to_owned()),
-                                CopyReply::Restore => {
-                                    clipboard.set(backup);
-                                    Ok(String::new())
-                                }
-                                CopyReply::Ignore => panic!("no intervening manual copy"),
-                            }
-                        },
-                    ));
-                    poll_fn(|cx| {
-                        assert!(copy.as_mut().poll(cx).is_pending());
-                        if at_barrier.get() {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
+                            board.write(&[("text", "late selection")]);
                         }
-                    })
-                    .await;
-                    focus.set(window);
-                    page.set(url);
-                    release.send(()).unwrap();
-                    assert_eq!(
-                        copy.await.unwrap(),
-                        if allowed { "late selection" } else { "" }
-                    );
-                    assert_eq!(keys_sent.get(), !switch_before_send || allowed);
-                    assert_eq!(
-                        clipboard.get(),
-                        if allowed {
-                            "late selection"
-                        } else {
-                            "original"
-                        }
-                    );
-                }
+                    };
+                    tokio::join!(capture, source_app).0
+                });
+                assert_eq!(
+                    result.unwrap().as_deref(),
+                    Some(if allowed { "late selection" } else { "" })
+                );
+                assert_eq!(keys_sent.get(), !switch_before_send || allowed);
+                assert_eq!(
+                    board.items(),
+                    if allowed {
+                        vec![("text", "late selection")]
+                    } else {
+                        ORIGINAL.to_vec()
+                    }
+                );
             }
-        });
+        }
     }
 
     #[test]
-    fn disabling_after_copy_was_sent_drains_the_reply_before_restoring() {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let state = RefCell::new(CopyState::default());
-            let guard = CopyGuard::Automatic(
-                state.borrow().epoch,
-                SelectionWindow {
-                    process: 42,
-                    window: 1,
-                },
+    fn disabling_after_copy_was_sent_rolls_back_text_and_image_replies() {
+        let _state = lock_copy_state();
+        let source = window(1);
+        for reply in [&[("text", "late selection")][..], IMAGE] {
+            let board = FakeBoard::new(ORIGINAL, || true);
+            let guard = gesture(source);
+            let result = run_capture(&board, guard, async {
+                // The real settings command, as the preference toggle invokes it.
+                crate::commands::set_copy_on_select(false).unwrap();
+                board.write(reply);
+            });
+            crate::commands::set_copy_on_select(true).unwrap();
+            assert_eq!(result.unwrap().as_deref(), Some(""));
+            assert_eq!(
+                board.items(),
+                ORIGINAL,
+                "reply {reply:?} was left on the board"
             );
-            let clipboard = Cell::new("original");
-            let revision = Cell::new(1);
-            let copied = clipboard_transaction(
-                || Ok(Some((state.borrow().manual_copy_version, clipboard.get()))),
-                || async {
-                    state.borrow_mut().setting_changed();
-                    assert_eq!(clipboard.get(), "original");
-                    tokio::task::yield_now().await;
-                    revision.set(2);
-                    clipboard.set("late selection");
-                    read_changed_text(1, || Some(revision.get()), || Ok(Some(clipboard.get())))
-                },
-                |(manual, backup), reply| {
-                    let (observed, _) = reply.as_ref().unwrap().unwrap();
-                    let state = state.borrow();
-                    let action = automatic_reply(
-                        observed,
-                        Some(revision.get()),
-                        state.manual_copy_unchanged(manual),
-                        guard.matches(&state),
-                        false,
-                    );
-                    assert_eq!(action, CopyReply::Restore);
-                    if action == CopyReply::Restore {
-                        clipboard.set(backup);
-                    }
-                    Ok(())
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(copied, Some((2, "late selection")));
-            assert_eq!(clipboard.get(), "original");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_capture_never_rolls_back_a_write_after_its_reply() {
+        let _state = lock_copy_state();
+        let source = window(1);
+        // The click comes before the source answers with an image only. TextGO sees
+        // that reply; a later image with text and private data belongs to another app.
+        let board = FakeBoard::new(ORIGINAL, || true);
+        let guard = gesture(source);
+        let result = run_capture(&board, guard, async {
+            click(&board, source);
+            let reply = board.write(IMAGE);
+            board.observed(reply).await;
+            board.write(MIXED);
         });
+        assert_eq!(result.unwrap().as_deref(), Some(""));
+        assert_eq!(board.items(), MIXED);
+
+        // The reply can land and be replaced between two polls. The click recorded
+        // the reply's revision, so the newer item is still not TextGO's to roll back.
+        let board = FakeBoard::new(ORIGINAL, || true);
+        let guard = gesture(source);
+        let result = run_capture(&board, guard, async {
+            board.write(IMAGE);
+            click(&board, source);
+            board.write(MIXED);
+        });
+        assert_eq!(result.unwrap().as_deref(), Some(""));
+        assert_eq!(board.items(), MIXED);
+
+        // A click after the image reply still rolls back exactly that reply.
+        let board = FakeBoard::new(ORIGINAL, || true);
+        let guard = gesture(source);
+        let result = run_capture(&board, guard, async {
+            let reply = board.write(IMAGE);
+            board.observed(reply).await;
+            click(&board, source);
+        });
+        assert_eq!(result.unwrap().as_deref(), Some(""));
+        assert_eq!(board.items(), ORIGINAL);
     }
 
     #[test]
@@ -1140,5 +1319,209 @@ mod tests {
         state.setting_changed(); // disable again before the same delayed write
         assert!(!pending.matches(&state));
         assert!(state.manual_copy(false, now).is_none());
+    }
+
+    const TIMEOUT: Duration = Duration::from_millis(250);
+    const ALLOWED_PAGE: Option<&str> = Some("https://allowed.example/");
+    type Items = Vec<(&'static str, &'static str)>;
+    const ORIGINAL: &[(&str, &str)] = &[
+        ("text", "original"),
+        ("rtf", "{\\rtf1 original}"),
+        ("private", "editor data"),
+    ];
+    const IMAGE: &[(&str, &str)] = &[("png", "selected picture")];
+    const MIXED: &[(&str, &str)] = &[
+        ("png", "newer picture"),
+        ("text", "new caption"),
+        ("private", "newer data"),
+    ];
+
+    fn window(window: isize) -> SelectionWindow {
+        SelectionWindow { process: 7, window }
+    }
+
+    /// Enable copy on select for one test. The setting is reset before the lock is released.
+    fn lock_copy_state() -> (Enabled, std::sync::MutexGuard<'static, ()>) {
+        let lock = COPY_STATE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::commands::set_copy_on_select(true).unwrap();
+        (Enabled, lock)
+    }
+
+    /// Leaves the process-wide setting off for the other tests.
+    struct Enabled;
+    impl Drop for Enabled {
+        fn drop(&mut self) {
+            let _ = crate::commands::set_copy_on_select(false);
+        }
+    }
+
+    /// The gesture a mouse release starts.
+    fn gesture(source: SelectionWindow) -> CopyGuard {
+        CopyGuard::Automatic(CopyEpoch::begin_mouse_selection().unwrap(), source)
+    }
+
+    /// What a mouse press records while Copy is in flight (`begin_mouse_press`
+    /// reads the focused window and revision from the platform).
+    fn click(board: &FakeBoard, focused: SelectionWindow) {
+        COPY_STATE
+            .lock()
+            .unwrap()
+            .advance_gesture(Some((focused, board.revision().unwrap())));
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// Run a capture whose Copy the source receives; `after_copy` plays the source
+    /// and other applications once the keys were sent.
+    fn run_capture(
+        board: &FakeBoard,
+        guard: CopyGuard,
+        after_copy: impl Future<Output = ()>,
+    ) -> Result<Option<String>, AppError> {
+        let (sent, copy_sent) = tokio::sync::oneshot::channel();
+        block_on(async {
+            let capture = automatic_capture(board.clone(), guard, TIMEOUT, |allowed| {
+                let send = allowed();
+                let _ = sent.send(send);
+                async move { Ok(send) }
+            });
+            let others = async {
+                assert!(copy_sent.await.unwrap(), "Copy was not sent");
+                after_copy.await;
+            };
+            tokio::join!(capture, others).0
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    enum BackupMode {
+        Complete,
+        Refused,
+        ChangedDuringCopy,
+    }
+
+    /// A board whose writers the test plays. Each write is one revision.
+    #[derive(Clone)]
+    struct FakeBoard(Arc<Fake>);
+
+    struct Fake {
+        board: Mutex<(u64, Items)>,
+        observed: tokio::sync::watch::Sender<u64>,
+        source: Box<dyn Fn() -> bool + Send + Sync>,
+        backup: Mutex<BackupMode>,
+    }
+
+    impl FakeBoard {
+        fn new(
+            items: &[(&'static str, &'static str)],
+            source: impl Fn() -> bool + Send + Sync + 'static,
+        ) -> Self {
+            Self(Arc::new(Fake {
+                board: Mutex::new((1, items.to_vec())),
+                observed: tokio::sync::watch::channel(0).0,
+                source: Box::new(source),
+                backup: Mutex::new(BackupMode::Complete),
+            }))
+        }
+
+        fn with_backup(self, backup: BackupMode) -> Self {
+            *self.0.backup.lock().unwrap() = backup;
+            self
+        }
+
+        fn write(&self, items: &[(&'static str, &'static str)]) -> u64 {
+            let mut board = self.0.board.lock().unwrap();
+            board.0 += 1;
+            board.1 = items.to_vec();
+            board.0
+        }
+
+        fn items(&self) -> Items {
+            self.0.board.lock().unwrap().1.clone()
+        }
+
+        fn expected_after_backup(&self) -> Items {
+            match *self.0.backup.lock().unwrap() {
+                BackupMode::ChangedDuringCopy => vec![("text", "written during backup")],
+                _ => ORIGINAL.to_vec(),
+            }
+        }
+
+        /// Wait until TextGO has read the board at this revision.
+        async fn observed(&self, revision: u64) {
+            let mut seen = self.0.observed.subscribe();
+            seen.wait_for(|&seen| seen >= revision).await.unwrap();
+        }
+    }
+
+    impl AutomaticBoard for FakeBoard {
+        type Board = FakeBoard;
+        type Snapshot = (FakeBoard, Items);
+
+        fn run<T: Send + 'static>(
+            &self,
+            work: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+        ) -> Result<T, AppError> {
+            work()
+        }
+
+        fn hold<T>(
+            &self,
+            work: impl FnOnce(&FakeBoard) -> Result<T, AppError>,
+        ) -> Result<T, AppError> {
+            work(self)
+        }
+
+        fn revision(&self) -> Option<u64> {
+            Some(self.0.board.lock().unwrap().0)
+        }
+
+        fn snapshot(&self) -> Option<Self::Snapshot> {
+            let backup = *self.0.backup.lock().unwrap();
+            let items = self.items();
+            match backup {
+                BackupMode::Complete => Some((self.clone(), items)),
+                BackupMode::Refused => None,
+                BackupMode::ChangedDuringCopy => {
+                    self.write(&[("text", "written during backup")]);
+                    Some((self.clone(), items))
+                }
+            }
+        }
+
+        fn observe(board: &FakeBoard, expired: bool) -> Result<Observed, AppError> {
+            let (revision, items) = board.0.board.lock().unwrap().clone();
+            let has = |format| items.iter().any(|&(kind, _)| kind == format);
+            let text = items
+                .iter()
+                .find(|&&(kind, _)| kind == "text")
+                .map(|&(_, data)| data.to_owned());
+            let observed = read_automatic_content(
+                text,
+                expired,
+                || has("line"),
+                || Ok((items.is_empty(), has("text"))),
+            );
+            board.0.observed.send_replace(revision);
+            observed
+        }
+
+        fn restore((board, items): Self::Snapshot, revision: u64) -> Result<(), AppError> {
+            let mut current = board.0.board.lock().unwrap();
+            if current.0 == revision {
+                *current = (revision + 1, items);
+            }
+            Ok(())
+        }
+
+        fn source_allowed(&self, _guard: CopyGuard) -> bool {
+            (self.0.source)()
+        }
     }
 }

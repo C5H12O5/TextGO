@@ -336,12 +336,15 @@ fn handle_mouse_release() -> Result<(), AppError> {
     // Rules remain exclusive. Capture an automatic double-click copy while its source still has focus.
     let pos = mouse_pos()?;
     let (count, epoch) = record_click(Instant::now(), pos, is_valid_cursor, triple_click_tracked);
-    match count {
-        2 if COPY_ON_SELECT.load(Ordering::Relaxed) => {
-            if let Some(copy_epoch) = CopyEpoch::begin_mouse_selection() {
-                start_automatic_selection(DBCLICK_SHORTCUT, copy_epoch, Some(epoch))?;
+    let captured = count == 2
+        && match CopyEpoch::begin_mouse_selection() {
+            Some(copy_epoch) => {
+                start_automatic_selection(DBCLICK_SHORTCUT, copy_epoch, Some(epoch))?
             }
-        }
+            None => false,
+        };
+    match count {
+        2 if captured => (),
         2 if triple_click_tracked => {
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(MAX_DBCLICK_INTERVAL).await;
@@ -482,27 +485,30 @@ fn is_ibeam_cursor() -> bool {
 }
 
 /// Bind the capture to this gesture before yielding to the clipboard or frontend.
+/// Returns false when the gesture cannot be captured and should be emitted as it is
+/// with copy on select off; the frontend then reads the selection itself.
 fn start_automatic_selection(
     shortcut: &'static str,
     copy_epoch: CopyEpoch,
     double_click: Option<u64>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let deadline = tokio::time::Instant::now() + MAX_DBCLICK_INTERVAL;
     let Some(app) = APP_HANDLE.lock()?.clone() else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some((source, app_id)) = automatic_gesture_source(
+    let (source, app_id) = match route_gesture(
         shortcut,
         DRAG_PRESS_WINDOW.take().and_then(|origin| origin.id()),
         platform::get_selection_window(),
         |source| get_shortcut_context(&app, shortcut, Some(source)),
-    )?
-    else {
-        return Ok(());
+    ) {
+        GestureRoute::Capture(source, app_id) => (source, app_id),
+        GestureRoute::Ordinary => return Ok(false),
+        GestureRoute::Blocked => return Ok(true),
     };
     let guard = CopyGuard::Automatic(copy_epoch, source);
     if !guard.is_current() {
-        return Ok(());
+        return Ok(true);
     }
     // Clipboard capture can still complete if the frontend is temporarily unreachable.
     let notified = app.emit(
@@ -517,14 +523,11 @@ fn start_automatic_selection(
 
     tauri::async_runtime::spawn(async move {
         let capture = read_selection(app.clone(), true, guard);
-        let dispatch = |selection: String| -> Result<(), AppError> {
+        let dispatch = |selection: Option<String>| -> Result<(), AppError> {
             if notified.is_ok() && guard.is_current() {
                 app.emit(
                     "shortcut",
-                    serde_json::json!({
-                        "shortcut": shortcut, "selection": selection, "appId": app_id,
-                        "captureId": copy_epoch
-                    }),
+                    gesture_payload(shortcut, &app_id, copy_epoch, selection),
                 )?;
             }
             Ok(())
@@ -533,16 +536,17 @@ fn start_automatic_selection(
             copy_before_double_click_rules(
                 epoch,
                 capture,
-                async {
-                    tokio::time::sleep_until(deadline).await;
-                    guard.can_read()
-                },
+                tokio::time::sleep_until(deadline),
+                || guard.can_read(),
                 dispatch,
             )
             .await
         } else {
             capture.await.and_then(|selection| {
-                if selection.trim().is_empty() {
+                if selection
+                    .as_ref()
+                    .is_some_and(|text| text.trim().is_empty())
+                {
                     Ok(())
                 } else {
                     dispatch(selection)
@@ -553,35 +557,75 @@ fn start_automatic_selection(
             warn!("Could not complete automatic selection: {error}");
         }
     });
-    Ok(())
+    Ok(true)
 }
 
-fn automatic_gesture_source(
+/// A captured selection completes its pending capture. Without one (the clipboard
+/// could not be backed up), the event matches copy on select off.
+fn gesture_payload(
+    shortcut: &str,
+    app_id: &str,
+    copy_epoch: CopyEpoch,
+    selection: Option<String>,
+) -> serde_json::Value {
+    match selection {
+        Some(selection) => serde_json::json!({
+            "shortcut": shortcut, "selection": selection, "appId": app_id, "captureId": copy_epoch
+        }),
+        None => serde_json::json!({ "shortcut": shortcut, "selection": "", "appId": app_id }),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GestureRoute {
+    Capture(platform::SelectionWindow, String),
+    /// Emit the gesture as with copy on select off.
+    Ordinary,
+    /// A blacklist rule matches the source.
+    Blocked,
+}
+
+/// Only a blacklist match suppresses the gesture. When the source cannot be bound
+/// to the gesture, its rules still run through the ordinary selection read.
+fn route_gesture(
     shortcut: &str,
     pressed: Option<isize>,
     source: Option<platform::SelectionWindow>,
     context: impl FnOnce(
         platform::SelectionWindow,
     ) -> Result<crate::commands::FrontmostContext, AppError>,
-) -> Result<Option<(platform::SelectionWindow, String)>, AppError> {
+) -> GestureRoute {
     let Some(source) = source else {
-        return Ok(None);
+        return GestureRoute::Ordinary;
     };
     if shortcut == DRAG_SHORTCUT && pressed != Some(source.window) {
-        return Ok(None);
+        return GestureRoute::Ordinary;
     }
-    let context = context(source)?;
-    Ok((!context.blocked).then_some((source, context.app_id)))
+    match context(source) {
+        Ok(context) if context.unconfirmed_page => GestureRoute::Ordinary,
+        Ok(context) if context.blocked => GestureRoute::Blocked,
+        Ok(context) => GestureRoute::Capture(source, context.app_id),
+        Err(_) => GestureRoute::Ordinary,
+    }
 }
 
 async fn copy_before_double_click_rules(
     epoch: u64,
-    capture: impl std::future::Future<Output = Result<String, AppError>>,
-    source_still_active_at_deadline: impl std::future::Future<Output = bool>,
-    dispatch: impl FnOnce(String) -> Result<(), AppError>,
+    capture: impl std::future::Future<Output = Result<Option<String>, AppError>>,
+    deadline: impl std::future::Future<Output = ()>,
+    source_still_active: impl FnOnce() -> bool,
+    dispatch: impl FnOnce(Option<String>) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     let selection = capture.await?;
-    if !selection.trim().is_empty() && source_still_active_at_deadline.await {
+    if selection
+        .as_ref()
+        .is_some_and(|text| text.trim().is_empty())
+    {
+        return Ok(());
+    }
+    deadline.await;
+    // A captured rule still needs its source. An ordinary read runs as with the feature off.
+    if selection.is_none() || source_still_active() {
         dispatch_pending_double_click(epoch, || dispatch(selection))?;
     }
     Ok(())
@@ -599,7 +643,9 @@ fn mouse_shortcut_app_id(app: &tauri::AppHandle, shortcut: &str) -> Option<Strin
 fn emit_event(shortcut: &'static str, click_epoch: Option<u64>) -> Result<(), AppError> {
     if shortcut != "LongPress" && click_epoch.is_none() {
         if let Some(copy_epoch) = CopyEpoch::begin_mouse_selection() {
-            return start_automatic_selection(shortcut, copy_epoch, None);
+            if start_automatic_selection(shortcut, copy_epoch, None)? {
+                return Ok(());
+            }
         }
     }
     let app = APP_HANDLE.lock()?.clone();
@@ -763,58 +809,93 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
 
-    static CLICK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Click epochs, copy epochs and the setting are process-wide.
+    fn lock_shared_state() -> std::sync::MutexGuard<'static, ()> {
+        crate::commands::COPY_STATE_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
-    #[test]
-    fn drag_only_reads_the_window_where_the_button_was_pressed() {
-        let source = platform::SelectionWindow {
-            process: 12,
-            window: 3,
-        };
-        for (pressed, released, accepted) in [
-            (Some(3), Some(source), true),
-            (Some(2), Some(source), false), // same app, another window already has a selection
-            (None, Some(source), false),
-            (Some(3), None, false),
-        ] {
-            let result = automatic_gesture_source(DRAG_SHORTCUT, pressed, released, |_| {
-                assert!(accepted, "unexpected context lookup in the destination");
-                Ok(crate::commands::FrontmostContext {
-                    blocked: false,
-                    app_id: "app".into(),
-                })
-            })
-            .unwrap();
-            assert_eq!(result.is_some(), accepted);
+    fn context(blocked: bool, unconfirmed_page: bool) -> crate::commands::FrontmostContext {
+        crate::commands::FrontmostContext {
+            blocked: blocked || unconfirmed_page,
+            unconfirmed_page,
+            app_id: "app".into(),
         }
     }
 
     #[test]
-    fn only_an_identified_allowed_gesture_can_announce_a_pending_capture() {
+    fn drag_only_captures_the_window_where_the_button_was_pressed() {
+        let source = platform::SelectionWindow {
+            process: 12,
+            window: 3,
+        };
+        for (pressed, released, route) in [
+            (
+                Some(3),
+                Some(source),
+                GestureRoute::Capture(source, "app".into()),
+            ),
+            // Same app, another window already has a selection: read it only as with
+            // copy on select off, never into the clipboard.
+            (Some(2), Some(source), GestureRoute::Ordinary),
+            (None, Some(source), GestureRoute::Ordinary), // press window not resolved
+            (Some(3), None, GestureRoute::Ordinary),
+        ] {
+            let captured = matches!(route, GestureRoute::Capture(..));
+            assert_eq!(
+                route_gesture(DRAG_SHORTCUT, pressed, released, |_| {
+                    assert!(captured, "unexpected context lookup in the destination");
+                    Ok(context(false, false))
+                }),
+                route
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_blacklist_match_suppresses_a_gesture_that_cannot_be_captured() {
         let source = platform::SelectionWindow {
             process: 12,
             window: 3,
         };
         assert_eq!(
-            automatic_gesture_source(DBCLICK_SHORTCUT, None, None, |_| panic!("no source"))
-                .unwrap(),
-            None
+            route_gesture(DBCLICK_SHORTCUT, None, None, |_| panic!("no source")),
+            GestureRoute::Ordinary
         );
-        for blocked in [true, false] {
-            let accepted = automatic_gesture_source(DBCLICK_SHORTCUT, None, Some(source), |_| {
-                Ok(crate::commands::FrontmostContext {
-                    blocked,
-                    app_id: "app".into(),
-                })
-            })
-            .unwrap();
-            assert_eq!(accepted, (!blocked).then_some((source, "app".into())));
+        for (blocked, unconfirmed_page, route) in [
+            (true, false, GestureRoute::Blocked),
+            (false, true, GestureRoute::Ordinary),
+            (false, false, GestureRoute::Capture(source, "app".into())),
+        ] {
+            assert_eq!(
+                route_gesture(DBCLICK_SHORTCUT, None, Some(source), |_| {
+                    Ok(context(blocked, unconfirmed_page))
+                }),
+                route
+            );
         }
-        assert!(
-            automatic_gesture_source(DBCLICK_SHORTCUT, None, Some(source), |_| Err(
+        assert_eq!(
+            route_gesture(DBCLICK_SHORTCUT, None, Some(source), |_| Err(
                 "store unavailable".into()
-            ))
-            .is_err()
+            )),
+            GestureRoute::Ordinary
+        );
+    }
+
+    #[test]
+    fn an_unavailable_capture_is_delivered_like_copy_on_select_off() {
+        let epoch = CopyEpoch::default();
+        assert_eq!(
+            gesture_payload(DRAG_SHORTCUT, "app", epoch, Some("word".into())),
+            serde_json::json!({
+                "shortcut": DRAG_SHORTCUT, "selection": "word", "appId": "app", "captureId": 0
+            })
+        );
+        // No captureId: the frontend reads the selection as for an ordinary gesture.
+        assert_eq!(
+            gesture_payload(DRAG_SHORTCUT, "app", epoch, None),
+            serde_json::json!({ "shortcut": DRAG_SHORTCUT, "selection": "", "appId": "app" })
         );
     }
 
@@ -838,7 +919,7 @@ mod tests {
 
     #[test]
     fn click_sequences_keep_double_and_triple_clicks_exclusive() {
-        let _test = CLICK_TEST.lock().unwrap();
+        let _test = lock_shared_state();
         let start = Instant::now();
         let pos = (10.0, 10.0);
 
@@ -1026,7 +1107,7 @@ mod tests {
 
     #[test]
     fn double_click_copies_before_destination_press_or_triple_click() {
-        let _test = CLICK_TEST.lock().unwrap();
+        let _test = lock_shared_state();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let source = (10., 10.);
             let start = Instant::now();
@@ -1042,7 +1123,7 @@ mod tests {
                     epoch,
                     async {
                         clipboard.set("word");
-                        Ok("word".into())
+                        Ok(Some("word".into()))
                     },
                     async {
                         if let Some(pos) = destination {
@@ -1054,10 +1135,10 @@ mod tests {
                                 record_click(second + Duration::from_millis(60), pos, true, true);
                             assert_eq!(count, if pos == source { 3 } else { 1 });
                         }
-                        true
                     },
+                    || true,
                     |selection| {
-                        assert_eq!(selection, "word");
+                        assert_eq!(selection.as_deref(), Some("word"));
                         double_rule.set(true);
                         Ok(())
                     },
@@ -1067,15 +1148,44 @@ mod tests {
                 assert_eq!(clipboard.get(), "word");
                 assert_eq!(double_rule.get(), destination.is_none());
             }
+            // Another window became active without a mouse press.
             let epoch = *MOUSE_CLICK_EPOCH.lock().unwrap();
             copy_before_double_click_rules(
                 epoch,
-                async { Ok("word".into()) },
-                async { false }, // Another window became active without a mouse press.
+                async { Ok(Some("word".into())) },
+                async {},
+                || false,
                 |_| panic!("dispatched a rule after losing the source window"),
             )
             .await
             .unwrap();
+            // Without a capture the rule still waits for a possible third click, then
+            // runs like copy on select off, which does not track the source window.
+            for third_click in [false, true] {
+                cancel_pending_click(true);
+                record_click(start, source, true, true);
+                let (_, epoch) =
+                    record_click(start + Duration::from_millis(50), source, true, true);
+                let dispatched = Cell::new(false);
+                copy_before_double_click_rules(
+                    epoch,
+                    async { Ok(None) },
+                    async {
+                        if third_click {
+                            cancel_pending_click(false);
+                        }
+                    },
+                    || panic!("an ordinary read does not need the source window"),
+                    |selection| {
+                        assert_eq!(selection, None);
+                        dispatched.set(true);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(dispatched.get(), !third_click);
+            }
             cancel_pending_click(true);
         });
     }
@@ -1096,6 +1206,7 @@ mod tests {
 
     #[test]
     fn copy_detection_distinguishes_simulated_and_user_input() {
+        let _test = lock_shared_state();
         #[cfg(target_os = "macos")]
         let modifier = Key::MetaLeft;
         #[cfg(target_os = "windows")]

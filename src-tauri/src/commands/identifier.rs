@@ -38,6 +38,10 @@ pub(super) fn blacklist_blocks(
 /// Blacklist decision and optional identifier for the frontmost application.
 pub struct FrontmostContext {
     pub blocked: bool,
+    /// Blocked only because website rules exist and the source browser page could not
+    /// be identified. Automatic copies stay blocked; mouse rules run as they do with
+    /// copy on select off.
+    pub unconfirmed_page: bool,
     /// Empty when the identifier was not needed or could not be obtained.
     pub app_id: String,
 }
@@ -99,8 +103,12 @@ pub(super) fn check_frontmost_context(
     });
 
     // Preserve application-first matching and skip further work after a block.
-    let blocked =
-        blocked_by_app || (!website_rules.is_empty() && website_blocked(get_url(), &website_rules));
+    let page = if blocked_by_app || website_rules.is_empty() {
+        Some(false)
+    } else {
+        website_blocked(get_url(), &website_rules)
+    };
+    let blocked = blocked_by_app || page != Some(false);
 
     // Application rules already attempted the lookup; do not retry even if it failed.
     if !blocked && app_rules.is_empty() && needs_app_id() {
@@ -109,20 +117,22 @@ pub(super) fn check_frontmost_context(
 
     FrontmostContext {
         blocked,
+        unconfirmed_page: page.is_none(),
         app_id: app_id.unwrap_or_default(),
     }
 }
 
-fn website_blocked(page: platform::Website, rules: &[&String]) -> bool {
+/// `None` when a browser page cannot be identified.
+fn website_blocked(page: platform::Website, rules: &[&String]) -> Option<bool> {
     let (url, confirmed) = match page {
-        platform::Website::UnknownBrowserPage => return true,
-        platform::Website::Other(None) => return false,
+        platform::Website::UnknownBrowserPage => return None,
+        platform::Website::Other(None) => return Some(false),
         platform::Website::Other(Some(url)) => (url, false),
         platform::Website::BrowserUrl(url) => (url, true),
     };
     debug!("Checking website blacklist for url: {}", url);
     let trimmed = url.trim_end_matches('/');
-    rules.iter().any(|rule| {
+    Some(rules.iter().any(|rule| {
         let pattern = WildMatch::new_case_insensitive(rule.trim_end_matches('/'));
         // A confirmed directory URL ending in '/' also matches a trailing '/*'.
         // Ordinary shortcuts retain their existing trailing-slash normalization.
@@ -132,7 +142,7 @@ fn website_blocked(page: platform::Website, rules: &[&String]) -> bool {
             debug!("Website blocked by rule: {}", rule);
         }
         blocked
-    })
+    }))
 }
 
 /// Check if a rule is for websites (starts with http:// or https://).
@@ -232,8 +242,11 @@ mod tests {
     fn automatic_copies_require_a_confirmed_browser_url_only_for_website_rules() {
         use platform::Website;
         let websites = ["https://blocked.example/*".to_owned()];
+        // (blocked, blocked only because the page is unknown)
         let evaluate = |page| {
-            check_frontmost_context(&websites, || false, || panic!("no app rule"), || page).blocked
+            let context =
+                check_frontmost_context(&websites, || false, || panic!("no app rule"), || page);
+            (context.blocked, context.unconfirmed_page)
         };
         for unknown in [
             None,
@@ -242,20 +255,40 @@ mod tests {
             Some("file:///test"),
             Some("https://"),
         ] {
-            assert!(evaluate(Website::browser_document(
-                unknown.map(str::to_owned)
-            )));
+            assert_eq!(
+                evaluate(Website::browser_document(unknown.map(str::to_owned))),
+                (true, true)
+            );
         }
-        assert!(evaluate(Website::browser_document(Some(
-            "HTTPS://BLOCKED.EXAMPLE/page".into()
-        ))));
-        assert!(!evaluate(Website::browser_document(Some(
-            "https://allowed.example/".into()
-        ))));
+        assert_eq!(
+            evaluate(Website::browser_document(Some(
+                "HTTPS://BLOCKED.EXAMPLE/page".into()
+            ))),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate(Website::browser_document(Some(
+                "https://allowed.example/".into()
+            ))),
+            (false, false)
+        );
         let directory = "https://blocked.example/".to_owned();
-        assert!(evaluate(Website::browser_document(Some(directory.clone()))));
-        assert!(!evaluate(Website::from(Some(directory))));
-        assert!(!evaluate(Website::from(None))); // ordinary unreadable URL keeps main's behavior
+        assert_eq!(
+            evaluate(Website::browser_document(Some(directory.clone()))),
+            (true, false)
+        );
+        assert_eq!(evaluate(Website::from(Some(directory))), (false, false));
+        // ordinary unreadable URL keeps main's behavior
+        assert_eq!(evaluate(Website::from(None)), (false, false));
+        // A matching application rule decides before the page is looked up.
+        let rules = ["com.blocked.browser".to_owned(), websites[0].clone()];
+        let context = check_frontmost_context(
+            &rules,
+            || false,
+            || Some("com.blocked.browser".into()),
+            || panic!("the application is already blocked"),
+        );
+        assert!(context.blocked && !context.unconfirmed_page);
         for rules in [vec![], vec!["native.editor".to_owned()]] {
             assert!(
                 !check_frontmost_context(

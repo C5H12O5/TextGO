@@ -442,6 +442,41 @@ test('pending double click invalidates older predicates immediately and a late c
   }
 });
 
+test('a gesture whose clipboard cannot be backed up runs its rule once through the ordinary read', async () => {
+  const f = fixture(
+    [],
+    async (command, args) => {
+      if (command === 'get_selection') return ' original ';
+      if (command === 'get_clipboard_text') return 'clipboard';
+      assert.equal(command, 'execute_shell', `unexpected ${command} ${JSON.stringify(args)}`);
+      return 'done';
+    },
+    true
+  );
+  const { DRAG_SHORTCUT: shortcut } = f.load('$lib/constants');
+  f.stores.scripts = { current: [{ id: 'log', lang: 'shell', script: 'log' }] };
+  f.stores.shortcuts.current[shortcut] = {
+    mode: 'quiet',
+    rules: [{ id: 'log', case: '', action: 'script-log', shortcut }]
+  };
+  f.load('$lib/shortcut');
+  const handle = (payload) => f.listeners.get('shortcut')({ payload });
+  await handle({ shortcut, captureId: 1, pending: true });
+  // The native side emits the gesture as it does with copy on select off.
+  await handle({ shortcut, selection: '', appId: 'app' });
+  // A late result for the abandoned capture must not run the rule again.
+  await handle({ shortcut, captureId: 1, selection: 'late capture' });
+  assert.deepEqual(
+    f.calls.map(({ command, args }) => [command, command === 'execute_shell' ? JSON.parse(args.data).selection : null]),
+    [
+      ['get_selection', null],
+      ['get_clipboard_text', null],
+      ['execute_shell', ' original ']
+    ]
+  );
+  assert.deepEqual(f.errors, []);
+});
+
 test('disabling during native capture cannot start an ordinary selection read', async () => {
   const f = fixture();
   const shortcut = 'Shift+MouseClick';

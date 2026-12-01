@@ -49,6 +49,7 @@ final class SourceWindow: NSWindow {
     var testPID: Int32 = 0
     var copies = 0
     var imageReply = false
+    var replyDelay: TimeInterval = 0
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         handleCopy(event) || super.performKeyEquivalent(with: event)
     }
@@ -56,15 +57,25 @@ final class SourceWindow: NSWindow {
         guard event.modifierFlags.contains(.command), event.keyCode == 8 || event.charactersIgnoringModifiers == "c" else { return false }
         guard event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) == Int64(testPID) else { return true }
         copies += 1
-        board.clearContents()
-        if imageReply { board.setData(png, forType: .png) }
-        else { board.setString("selected text", forType: .string) }
+        let reply = { [self] in
+            board.clearContents()
+            if imageReply { board.setData(png, forType: .png) }
+            else { board.setString("selected text", forType: .string) }
+        }
+        if replyDelay > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + replyDelay, execute: reply) }
+        else { reply() }
         return true
     }
 
     func mouse(_ type: CGEventType, x: CGFloat) {
         let p = convertPoint(toScreen: NSPoint(x: x, y: 55))
         let point = CGPoint(x: p.x, y: NSScreen.screens[0].frame.maxY - p.y)
+        // Move first: a press posted away from the cursor can register as a drag from its old position.
+        if type == .leftMouseDown, CGEvent(source: nil)?.location != point {
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)!
+                .post(tap: .cghidEventTap)
+            pump(0.08)
+        }
         let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)!
         event.setIntegerValueField(.mouseEventClickState, value: 1)
         event.post(tap: .cghidEventTap)
@@ -103,6 +114,20 @@ final class SlowFormat: NSObject, NSPasteboardItemDataProvider {
     }
 }
 
+// The drag rule appends each selection it receives to this file.
+let ruleLog = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("textgo-selection-regression-\(getpid()).log")
+func ruleSelections() -> [String] {
+    ((try? String(contentsOf: ruleLog, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+}
+
+func mixedItem() -> NSPasteboardItem {
+    let item = NSPasteboardItem()
+    item.setData(png, forType: .png)
+    item.setString("new caption", forType: .string)
+    item.setString("private data", forType: privateType)
+    return item
+}
+
 func checkRollback(_ source: SourceWindow, mixed: Bool) throws {
     seed()
     source.imageReply = true
@@ -113,12 +138,8 @@ func checkRollback(_ source: SourceWindow, mixed: Bool) throws {
     source.mouse(.leftMouseDown, x: 210)
     source.mouse(.leftMouseUp, x: 210)
     if mixed {
-        let item = NSPasteboardItem()
-        item.setData(png, forType: .png)
-        item.setString("new caption", forType: .string)
-        item.setString("private data", forType: privateType)
         board.clearContents()
-        board.writeObjects([item])
+        board.writeObjects([mixedItem()])
         let revision = board.changeCount
         pump(1.3)
         try require(board.changeCount == revision && board.data(forType: .png) == png &&
@@ -129,6 +150,54 @@ func checkRollback(_ source: SourceWindow, mixed: Bool) throws {
         try require(board.string(forType: .string) == original && board.data(forType: .rtf) == rich,
                     "Original text and RTF were not restored after the click")
     }
+}
+
+// The click comes before the image reply, which TextGO observes. A later item from
+// another application must survive the cancelled capture.
+func checkReplyThenNewerItem(_ source: SourceWindow) throws {
+    seed()
+    source.imageReply = true
+    source.replyDelay = 0.25
+    defer { source.replyDelay = 0; source.imageReply = false }
+    let copies = source.copies
+    source.drag()
+    let sent = Date().addingTimeInterval(1)
+    while source.copies == copies && Date() < sent { pump(0.005) }
+    try require(source.copies == copies + 1, "Copy was not sent")
+    source.mouse(.leftMouseDown, x: 210)
+    source.mouse(.leftMouseUp, x: 210)
+    let replied = Date().addingTimeInterval(1)
+    while board.data(forType: .png) != png && Date() < replied { pump(0.005) }
+    try require(board.data(forType: .png) == png, "Missing delayed source PNG")
+    pump(0.1) // TextGO polls every 5 ms
+    board.clearContents()
+    board.writeObjects([mixedItem()])
+    let revision = board.changeCount
+    pump(1.3)
+    try require(board.changeCount == revision && board.data(forType: .png) == png &&
+                board.string(forType: .string) == "new caption" && board.string(forType: privateType) == "private data",
+                "A cancelled selection rolled back an item written after its reply")
+}
+
+// A file promise cannot be backed up for an automatic copy. The drag rule must still
+// run, through the same ordinary read used with copy on select off.
+func checkUnrestorableClipboard(_ source: SourceWindow) throws {
+    source.imageReply = false
+    let item = NSPasteboardItem()
+    item.setString(original, forType: .string)
+    let promise = NSPasteboard.PasteboardType(NSFilePromiseReceiver.readableDraggedTypes[0])
+    try require(item.setData(Data([1]), forType: promise), "Cannot create a file promise")
+    board.clearContents()
+    board.writeObjects([item])
+    let rules = ruleSelections().count
+    let copies = source.copies
+    source.drag()
+    pump(1.5)
+    try require(ruleSelections().dropFirst(rules) == ["selected text"],
+                "Drag rule did not run once without a restorable clipboard (got \(Array(ruleSelections().dropFirst(rules))), " +
+                "copies \(source.copies - copies), text \(board.string(forType: .string) ?? "nil"), types \(board.types ?? []))")
+    try require(source.copies == copies + 1 && board.string(forType: .string) == original,
+                "The ordinary read did not restore the original text")
 }
 
 func checkDelayedDrag(_ source: SourceWindow, _ control: OpaqueControl) throws {
@@ -160,11 +229,16 @@ func checkDelayedDrag(_ source: SourceWindow, _ control: OpaqueControl) throws {
     item.setDataProvider(delayed, forTypes: [privateType])
     seed(item)
     let revision = board.changeCount
+    let rules = ruleSelections().count
     source.drag()
     pump(1.5)
     try require(overlapConfirmed && destination.isKeyWindow, "Delayed cross-window drag did not run")
     try require(board.changeCount == revision && board.string(forType: .string) == original,
                 "Cross-window drag changed the clipboard")
+    // The drag cannot be bound to its source, so its rule reads the focused window as
+    // with copy on select off, without touching the clipboard.
+    try require(ruleSelections().dropFirst(rules) == ["preexisting selection in B"],
+                "Unbound drag rule did not run once (got \(Array(ruleSelections().dropFirst(rules))))")
 }
 
 func run() throws {
@@ -174,8 +248,17 @@ func run() throws {
         .appendingPathComponent("top.xylitol.textgo.selection-regression")
     try fm.createDirectory(at: settings, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: settings) }
-    let config: [String: Any] = ["copyOnSelect": true, "forceGetSelection": true, "iBeamCursor": false,
-                                  "longPress": false, "blacklist": [], "shortcuts": [:], "minimizeToTray": true]
+    try? fm.removeItem(at: ruleLog)
+    defer { try? fm.removeItem(at: ruleLog) }
+    let drag = "MouseClick+MouseMove"
+    let config: [String: Any] = [
+        "copyOnSelect": true, "forceGetSelection": true, "iBeamCursor": false,
+        "longPress": false, "blacklist": [], "minimizeToTray": true,
+        "scripts": [["id": "log", "lang": "shell",
+                     "script": "printf '%s\\n' \"$selection\" >> '\(ruleLog.path)'"]],
+        "shortcuts": [drag: ["mode": "quiet",
+                             "rules": [["id": "log", "shortcut": drag, "case": "", "action": "script-log"]]]]
+    ]
     try JSONSerialization.data(withJSONObject: config).write(to: settings.appendingPathComponent(".settings.dat"))
     let saved = try (board.pasteboardItems ?? []).map { item -> NSPasteboardItem in
         let copy = NSPasteboardItem()
@@ -224,10 +307,14 @@ func run() throws {
     var failures: [String] = []
     do { try checkRollback(source, mixed: true) }
     catch { failures.append(String(describing: error)) }
+    do { try checkReplyThenNewerItem(source) }
+    catch { failures.append(String(describing: error)) }
+    do { try checkUnrestorableClipboard(source) }
+    catch { failures.append(String(describing: error)) }
     do { try checkDelayedDrag(source, control) }
     catch { failures.append(String(describing: error)) }
     try require(failures.isEmpty, failures.joined(separator: "\n"))
-    print("PASS normal drag, image rollback, newer mixed formats and delayed cross-window drag")
+    print("PASS normal drag, image rollback, newer mixed formats, write after reply, unrestorable clipboard and delayed cross-window drag")
 }
 
 do { try run() } catch { print("FAIL", error); exit(1) }
