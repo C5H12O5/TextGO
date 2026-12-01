@@ -9,10 +9,14 @@ dependencies = [
  "base64 0.22.1",
  "clipboard-rs",
  "core-foundation 0.10.1",
+ "core-graphics 0.25.0",
  "enigo",
  "fern",
  "lingua",
  "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "plist",
  "rdev",
  "serde",
@@ -37,6 +41,7 @@ dependencies = [
  "tokio",
  "wildmatch",
  "windows 0.62.2",
+ "winreg",
 ]
 
 [[package]]

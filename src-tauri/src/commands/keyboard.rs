@@ -166,30 +166,81 @@ pub fn send_copy_keys(
         None
     };
 
+    #[cfg(target_os = "macos")]
+    let key = Key::Unicode('c');
+    #[cfg(target_os = "windows")]
+    let key = windows_copy_key(crate::USE_CTRL_C.load(Ordering::Relaxed));
+
+    send_copy_chord(key, release_modifiers.unwrap_or(true), || true).map(|_| ())
+}
+
+pub(crate) fn send_copy_chord(
+    key: Key,
+    release_modifiers: bool,
+    allowed: impl FnOnce() -> bool,
+) -> Result<bool, AppError> {
     let mut enigo_guard = lock_enigo()?;
     let enigo = enigo_guard.as_mut()?;
-
-    if release_modifiers.unwrap_or(true) {
+    if !allowed() {
+        return Ok(false);
+    }
+    if release_modifiers {
         release_modifier_keys(enigo)?;
     }
+    send_key_combination(enigo, key, &[COMMAND_OR_CONTROL])?;
+    Ok(true)
+}
 
-    // send Cmd+C or Ctrl+Insert/Ctrl+C based on setting
-    #[cfg(target_os = "macos")]
-    let (modifier, key) = (Key::Meta, Key::Unicode('c'));
-    #[cfg(not(target_os = "macos"))]
-    let (modifier, key) = {
-        if crate::USE_CTRL_C.load(Ordering::Relaxed) {
-            (Key::Control, Key::Unicode('c'))
-        } else {
-            (Key::Control, Key::Insert)
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_copy_key(ctrl_c: bool) -> Key {
+    if ctrl_c {
+        Key::Unicode('c')
+    } else {
+        Key::Insert
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn available_windows_copy_chord(
+    prefer_c: bool,
+    modifier_down: bool,
+    registered: impl Fn(bool) -> bool,
+) -> Option<bool> {
+    if modifier_down {
+        return None;
+    }
+    [prefer_c, !prefer_c]
+        .into_iter()
+        .find(|&ctrl_c| !registered(ctrl_c))
+}
+
+#[test]
+fn automatic_copy_never_sends_a_registered_windows_hotkey() {
+    for prefer_c in [true, false] {
+        for registered_c in [true, false] {
+            for registered_insert in [true, false] {
+                let registered = |ctrl_c| {
+                    if ctrl_c {
+                        registered_c
+                    } else {
+                        registered_insert
+                    }
+                };
+                assert_eq!(
+                    available_windows_copy_chord(prefer_c, true, registered),
+                    None
+                );
+                let chord = available_windows_copy_chord(prefer_c, false, registered);
+                assert_eq!(chord.is_none(), registered_c && registered_insert);
+                if let Some(ctrl_c) = chord {
+                    assert!(!registered(ctrl_c));
+                    if !registered(prefer_c) {
+                        assert_eq!(ctrl_c, prefer_c);
+                    }
+                }
+            }
         }
-    };
-
-    enigo.key(modifier, Direction::Press)?;
-    enigo.key(key, Direction::Click)?;
-    enigo.key(modifier, Direction::Release)?;
-
-    Ok(())
+    }
 }
 
 /// Send paste shortcut keys.

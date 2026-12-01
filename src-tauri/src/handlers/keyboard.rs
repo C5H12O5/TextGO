@@ -23,7 +23,7 @@ pub fn handle_keyboard_event(app: &AppHandle, hotkey: &Shortcut, event: Shortcut
         .and_then(|r| r.get(&hotkey.id).cloned())
         .unwrap_or_else(|| "Unknown".to_string());
 
-    let app_id = match get_shortcut_context(app, &shortcut) {
+    let app_id = match get_shortcut_context(app, &shortcut, None) {
         Ok(context) if context.blocked => return,
         Ok(context) => context.app_id,
         Err(_) => String::new(),

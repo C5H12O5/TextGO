@@ -51,6 +51,8 @@ export function updateActionId(prefix: string, actionId: string, newActionId: st
  * Shortcut manager class.
  */
 export class Manager {
+  private pendingCapture?: { id: number; isCurrent: () => boolean };
+
   constructor() {
     this.initialize();
   }
@@ -63,8 +65,32 @@ export class Manager {
       try {
         // listen for shortcut triggered events from Rust backend
         await listen('shortcut', async (event) => {
-          const payload = event.payload as { shortcut: string; selection: string; appId?: string };
-          await this.handleShortcutEvent(payload.shortcut, payload.selection, payload.appId);
+          const {
+            shortcut,
+            selection = '',
+            appId,
+            captureId,
+            pending
+          } = event.payload as {
+            shortcut: string;
+            selection?: string;
+            appId?: string;
+            captureId?: number;
+            pending?: boolean;
+          };
+          if (pending && captureId !== undefined) {
+            this.pendingCapture = { id: captureId, isCurrent: createExecutionGuard(true) };
+            return;
+          }
+          if (captureId !== undefined) {
+            const capture = this.pendingCapture;
+            if (capture?.id !== captureId) return;
+            this.pendingCapture = undefined;
+            if (selection.trim()) await this.handleShortcutEvent(shortcut, selection, appId, capture.isCurrent);
+            return;
+          }
+          this.pendingCapture = undefined;
+          await this.handleShortcutEvent(shortcut, selection, appId, createExecutionGuard());
         });
       } catch (error) {
         console.error(`Failed to initialize shortcut event listener: ${error}`);
@@ -78,11 +104,16 @@ export class Manager {
    * @param shortcut - triggered shortcut string
    * @param selection - selected text
    * @param appId - source application identifier captured by the native shortcut handler
+   * @param isCurrent - validity of the original gesture, including time spent capturing it
    * @returns promise resolving after matching/execution; superseded selections are discarded
    */
-  private async handleShortcutEvent(shortcut: string, selection: string, appId = ''): Promise<void> {
+  private async handleShortcutEvent(
+    shortcut: string,
+    selection: string,
+    appId: string | undefined,
+    isCurrent: () => boolean
+  ): Promise<void> {
     try {
-      const isCurrent = createExecutionGuard();
       await Promise.all([shortcuts.ready, toolbarPositionOffsetX.ready, toolbarPositionOffsetY.ready]);
       if (!isCurrent()) {
         return;
@@ -97,20 +128,13 @@ export class Manager {
 
       // get all rules bound to this shortcut
       const s = shortcuts.current[shortcut];
-      if (!s || s.disabled || !s.rules || s.rules.length === 0) {
-        return;
-      }
-
-      // fetch selection for mouse shortcuts if not provided
+      if (!s || s.disabled || !s.rules?.length) return;
       const mouse = isMouseShortcut(shortcut);
+      // Enabled gestures arrive with their native capture. Only ordinary mouse rules
+      // request a selection, so toggling the preference cannot create a fallback read.
       if (mouse && !selection.trim()) {
         selection = await invoke<string>('get_selection', { mouse: true });
-        if (!isCurrent()) {
-          return;
-        }
-        if (!selection.trim()) {
-          return;
-        }
+        if (!isCurrent() || !selection.trim()) return;
       }
 
       const { matchAll, matchOne } = await import('$lib/matcher');

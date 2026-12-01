@@ -86,6 +86,114 @@ pub fn get_focus_target() -> Option<FocusTarget> {
     }
 }
 
+pub(crate) struct PressedWindow(isize);
+
+impl PressedWindow {
+    pub(crate) fn id(self) -> Option<isize> {
+        Some(self.0)
+    }
+}
+
+pub(crate) fn mouse_press_window() -> Option<PressedWindow> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT,
+    };
+
+    unsafe {
+        let mut pos = POINT::default();
+        GetCursorPos(&mut pos).ok()?;
+        let window = GetAncestor(WindowFromPoint(pos), GA_ROOT);
+        (!window.is_invalid()).then_some(PressedWindow(window.0 as isize))
+    }
+}
+
+pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
+    let window = get_focus_target()?;
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(HWND(window as *mut _), Some(&mut process)) };
+    (thread != 0).then_some(super::SelectionWindow { process, window })
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetClipboardSequenceNumber() -> u32;
+    fn GetAsyncKeyState(key: i32) -> i16;
+}
+
+pub(crate) fn clipboard_revision() -> Option<u64> {
+    let revision = unsafe { GetClipboardSequenceNumber() };
+    (revision != 0).then_some(u64::from(revision))
+}
+
+pub(crate) fn copy_modifier_down() -> bool {
+    // Shift, Ctrl, Alt (including AltGr), left and right Windows keys.
+    [0x10, 0x11, 0x12, 0x5b, 0x5c]
+        .iter()
+        .any(|&key| unsafe { GetAsyncKeyState(key) < 0 })
+}
+
+fn is_terminal_window(source: super::SelectionWindow) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut class = [0u16; 128];
+    let size = unsafe { GetClassNameW(HWND(source.window as *mut _), &mut class) };
+    matches!(
+        String::from_utf16_lossy(&class[..size as usize]).as_str(),
+        "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "VirtualConsoleClass" | "mintty"
+    )
+}
+
+pub(crate) fn send_automatic_copy(
+    source: super::SelectionWindow,
+    allowed: impl FnOnce() -> bool,
+) -> Result<bool, AppError> {
+    use crate::commands::{available_windows_copy_chord, send_copy_chord, windows_copy_key};
+    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_COPY};
+
+    let terminal = is_terminal_window(source);
+    let chord = {
+        let registered = crate::REGISTERED_SHORTCUTS.lock()?;
+        available_windows_copy_chord(
+            crate::USE_CTRL_C.load(std::sync::atomic::Ordering::Relaxed),
+            copy_modifier_down(),
+            |ctrl_c| {
+                if ctrl_c && terminal {
+                    return true;
+                }
+                let key = if ctrl_c { Code::KeyC } else { Code::Insert };
+                registered.contains_key(&Shortcut::new(Some(Modifiers::CONTROL), key).id)
+            },
+        )
+    };
+    if let Some(ctrl_c) = chord {
+        return send_copy_chord(windows_copy_key(ctrl_c), false, || {
+            allowed() && !copy_modifier_down()
+        });
+    }
+    // A held modifier or a registered chord can redirect a key event. WM_COPY targets only the control.
+    unsafe {
+        let window = HWND(source.window as *mut _);
+        let thread = GetWindowThreadProcessId(window, None);
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if thread == 0
+            || GetGUIThreadInfo(thread, &mut info).is_err()
+            || info.hwndActive != window
+            || info.hwndFocus.is_invalid()
+            || !allowed()
+        {
+            return Ok(false);
+        }
+        PostMessageW(Some(info.hwndFocus), WM_COPY, WPARAM(0), LPARAM(0))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(true)
+}
+
 /// Activate the window that owned focus before the popup opened.
 pub fn activate_focus_target(target: FocusTarget) -> Result<(), AppError> {
     unsafe {
@@ -169,7 +277,9 @@ fn get_focused_element() -> Result<IUIAutomationElement, AppError> {
 }
 
 /// Get first selected text range from given element.
-fn get_selected_range(element: &IUIAutomationElement) -> Result<IUIAutomationTextRange, AppError> {
+fn first_selection(
+    element: &IUIAutomationElement,
+) -> Result<Option<IUIAutomationTextRange>, AppError> {
     unsafe {
         // get text pattern from element
         let text_pattern: IUIAutomationTextPattern = element
@@ -182,19 +292,36 @@ fn get_selected_range(element: &IUIAutomationElement) -> Result<IUIAutomationTex
             .GetSelection()
             .map_err(|_| "Failed to get text selection")?;
 
-        if text_ranges.Length().unwrap_or(0) == 0 {
-            return Err("No text selection found".into());
+        if text_ranges
+            .Length()
+            .map_err(|_| "Cannot read selection range count")?
+            == 0
+        {
+            use windows::Win32::UI::Accessibility::SupportedTextSelection_None;
+            if text_pattern
+                .SupportedTextSelection()
+                .map_err(|_| "Cannot determine selection support")?
+                == SupportedTextSelection_None
+            {
+                return Err("Control does not support selection".into());
+            }
+            return Ok(None);
         }
 
         // get first selection range
         text_ranges
             .GetElement(0)
+            .map(Some)
             .map_err(|_| "Failed to get first selection range".into())
     }
 }
 
+fn get_selected_range(element: &IUIAutomationElement) -> Result<IUIAutomationTextRange, AppError> {
+    first_selection(element)?.ok_or_else(|| "No text selection found".into())
+}
+
 /// Get selected text in currently focused element.
-pub fn get_selection() -> Result<String, AppError> {
+pub fn get_selection(_automatic: bool) -> Result<Option<String>, AppError> {
     unsafe {
         // initialize COM
         let _com = ComGuard::new()?;
@@ -203,14 +330,16 @@ pub fn get_selection() -> Result<String, AppError> {
         let focused_element = get_focused_element()?;
 
         // get first selected text range
-        let text_range = get_selected_range(&focused_element)?;
+        let Some(text_range) = first_selection(&focused_element)? else {
+            return Ok(Some(String::new()));
+        };
 
         // extract text from range
         let text = text_range
             .GetText(-1)
             .map_err(|_| "Failed to get text from selection")?;
 
-        Ok(text.to_string())
+        Ok(Some(text.to_string()))
     }
 }
 
@@ -475,6 +604,12 @@ pub fn get_frontmost_app_id() -> Option<String> {
             return None;
         }
 
+        process_path(pid)
+    }
+}
+
+fn process_path(pid: u32) -> Option<String> {
+    unsafe {
         // open process with query information permission
         let process_handle =
             Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
@@ -495,6 +630,121 @@ pub fn get_frontmost_app_id() -> Option<String> {
         // convert to string
         String::from_utf16(&buffer[..size as usize]).ok()
     }
+}
+
+/// Registered Internet clients can use arbitrary executable names. Also recognize
+/// common portable browser executables, which may have no registry entries.
+fn browser_executable(path: &str) -> Option<bool> {
+    use winreg::{
+        enums::{
+            HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+        },
+        RegKey,
+    };
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if [
+        "chrome.exe",
+        "chromium.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "vivaldi.exe",
+        "opera.exe",
+        "arc.exe",
+        "zen.exe",
+        "librewolf.exe",
+        "waterfox.exe",
+        "iexplore.exe",
+    ]
+    .iter()
+    .any(|browser| name.eq_ignore_ascii_case(browser))
+    {
+        return Some(true);
+    }
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            let clients = match RegKey::predef(hive)
+                .open_subkey_with_flags(r"SOFTWARE\Clients\StartMenuInternet", KEY_READ | view)
+            {
+                Ok(clients) => clients,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for client in clients.enum_keys() {
+                let client = client.ok()?;
+                let command = clients
+                    .open_subkey(format!(r"{client}\shell\open\command"))
+                    .and_then(|key| key.get_value::<String, _>(""));
+                match command {
+                    Ok(command) if launches_executable(&command, path) => return Some(true),
+                    Ok(_) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+fn launches_executable(command: &str, path: &str) -> bool {
+    let command = command.trim_start();
+    if let Some(quoted) = command.strip_prefix('"') {
+        return quoted
+            .split_once('"')
+            .is_some_and(|(exe, _)| exe.eq_ignore_ascii_case(path));
+    }
+    command
+        .get(..path.len())
+        .is_some_and(|exe| exe.eq_ignore_ascii_case(path))
+        && command
+            .get(path.len()..)
+            .is_some_and(|args| args.is_empty() || args.starts_with(char::is_whitespace))
+}
+
+pub(crate) fn automatic_website(source: super::SelectionWindow) -> super::Website {
+    let Some(path) = process_path(source.process) else {
+        return super::Website::UnknownBrowserPage;
+    };
+    match browser_executable(&path) {
+        Some(true) => (),
+        Some(false) => return get_frontmost_url().into(),
+        None => return super::Website::UnknownBrowserPage,
+    }
+
+    let document = || -> Option<String> {
+        let _com = ComGuard::new().ok()?;
+        unsafe {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;
+            let root = automation
+                .ElementFromHandle(HWND(source.window as *mut _))
+                .ok()?;
+            let walker = automation.ControlViewWalker().ok()?;
+            let mut element = automation.GetFocusedElement().ok()?;
+            let mut url = None;
+            for _ in 0..64 {
+                if element.CurrentControlType().ok()? == UIA_DocumentControlTypeId {
+                    // Pick the outer page document, even when focus is in an iframe.
+                    url = element
+                        .GetCurrentPattern(UIA_ValuePatternId)
+                        .ok()
+                        .and_then(|p| p.cast::<IUIAutomationValuePattern>().ok())
+                        .and_then(|p| p.CurrentValue().ok())
+                        .map(|v| v.to_string());
+                }
+                if automation.CompareElements(&element, &root).ok()?.as_bool() {
+                    return url;
+                }
+                element = walker.GetParentElement(&element).ok()?;
+            }
+        }
+        None
+    };
+    super::Website::browser_document(document())
 }
 
 /// Get the current website URL from the frontmost browser.

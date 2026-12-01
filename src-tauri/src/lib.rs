@@ -10,9 +10,8 @@ use fern::colors::ColoredLevelConfig;
 use handlers::handle_keyboard_event;
 use log::LevelFilter;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_log::{Target, TargetKind};
@@ -62,15 +61,15 @@ pub const SIMULATED_INPUT_MARKER: u32 = 0x0054_474f;
 pub static CLIPBOARD: LazyLock<Mutex<Result<ClipboardContext, String>>> =
     LazyLock::new(|| Mutex::new(ClipboardContext::new().map_err(|e| e.to_string())));
 
-// global clipboard interrupted state for backup-restore flow
-pub static CLIPBOARD_RESTORE_INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-// global selected text cache with timestamp
-pub static SELECTION_TEXT_CACHE: LazyLock<Mutex<Option<(String, Instant)>>> =
-    LazyLock::new(|| Mutex::new(None));
-
 // global force get selection state (clipboard fallback)
 pub static FORCE_GET_SELECTION: AtomicBool = AtomicBool::new(true);
+
+// global copy on select state (mouse-triggered selections are kept in the clipboard)
+pub static COPY_ON_SELECT: AtomicBool = AtomicBool::new(false);
+
+fn is_triple_click_tracked() -> bool {
+    TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) || COPY_ON_SELECT.load(Ordering::Relaxed)
+}
 
 // global copy key setting (true = Ctrl+C, false = Ctrl+Insert)
 pub static USE_CTRL_C: AtomicBool = AtomicBool::new(false);
@@ -200,6 +199,7 @@ pub fn run() {
             set_ibeam_cursor_enabled,
             set_toolbar_hide_on_scroll,
             set_force_get_selection,
+            set_copy_on_select,
             set_copy_key,
             get_selection,
             get_clipboard_text,

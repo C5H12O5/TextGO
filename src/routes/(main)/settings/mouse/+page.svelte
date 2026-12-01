@@ -4,7 +4,14 @@
   import Setting from '$lib/components/Setting.svelte';
   import Toggle from '$lib/components/Toggle.svelte';
   import { m } from '$lib/paraglide/messages';
-  import { copyKey, forceGetSelection, iBeamCursor, longPress, longPressDuration } from '$lib/stores.svelte';
+  import {
+    copyKey,
+    copyOnSelect,
+    forceGetSelection,
+    iBeamCursor,
+    longPress,
+    longPressDuration
+  } from '$lib/stores.svelte';
   import { type } from '@tauri-apps/plugin-os';
   import CursorClickIcon from 'phosphor-svelte/lib/CursorClickIcon';
   import CursorTextIcon from 'phosphor-svelte/lib/CursorTextIcon';
@@ -15,6 +22,11 @@
 
 <div class="flex flex-col gap-2">
   <Setting icon={TextboxIcon} title={m.text_selection_settings()}>
+    <fieldset class="flex items-center justify-between gap-1">
+      <Label tip={m.copy_on_select_explain()} tipPlacement="duplex">{m.copy_on_select()}</Label>
+      <Toggle bind:value={copyOnSelect.current} />
+    </fieldset>
+    <div class="divider my-0 opacity-60"></div>
     <fieldset class="flex items-center justify-between gap-1">
       <Label tip={m.clipboard_fallback_explain()} tipPlacement="duplex">{m.clipboard_fallback()}</Label>
       <Toggle bind:value={forceGetSelection.current} />
