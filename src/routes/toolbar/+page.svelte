@@ -913,6 +913,12 @@
     const selectedText = selection;
     // the pinned screenshot this action was chosen for
     const pinnedCapture = docked ? (capture?.captureId ?? null) : null;
+    // recognized text is not selected in any application, so a replacement would be pasted
+    // wherever the focus happens to be and lost; show it in a popup instead
+    const rule: Rule =
+      pinnedCapture !== null && action.rule.outputMode === 'replace'
+        ? { ...action.rule, outputMode: 'popup' }
+        : action.rule;
     try {
       const isCurrent = createExecutionGuard();
       autoHideReady = false;
@@ -935,40 +941,37 @@
         if (!result.closed || !isCurrent() || requestId !== selectionRequestId) {
           return;
         }
-        // replacing text and scripts (which may type) would reach whatever application is in front
-        if (
-          !result.focusRestored &&
-          (action.rule.outputMode === 'replace' || action.rule.action.startsWith(SCRIPT_MARK))
-        ) {
-          console.warn(`Skipped ${action.rule.action}: the source application could not be focused`);
+        // scripts may type, which would reach whatever application is in front
+        if (!result.focusRestored && rule.action.startsWith(SCRIPT_MARK)) {
+          console.warn(`Skipped ${rule.action}: the source application could not be focused`);
           return;
         }
       }
 
-      if (action.rule.preview) {
-        if (action.rule.outputMode === 'replace') {
+      if (rule.preview) {
+        if (rule.outputMode === 'replace') {
           // replace selection with preview text
           await invoke('enter_text', {
             text: action.label,
-            clipboard: action.rule.clipboard
+            clipboard: rule.clipboard
           });
-        } else if (action.rule.outputMode === 'popup') {
+        } else if (rule.outputMode === 'popup') {
           // show popup with preview text
           await invoke('show_popup_sameplace', {
             payload: JSON.stringify({
               id: crypto.randomUUID(),
               result: action.label,
-              copyOnPopup: action.rule.clipboard
+              copyOnPopup: rule.clipboard
             }),
             placement: placement
           });
-        } else if (action.rule.outputMode === undefined && action.rule.clipboard) {
+        } else if (rule.outputMode === undefined && rule.clipboard) {
           // copy preview text to clipboard
           await invoke('set_clipboard_text', { text: action.label });
         }
       } else {
         // execute the action normally
-        await execute(action.rule, selectedText, placement, () => isCurrent() && requestId === selectionRequestId);
+        await execute(rule, selectedText, placement, () => isCurrent() && requestId === selectionRequestId);
       }
     } catch (error) {
       console.error(`Failed to execute action: ${error}`);

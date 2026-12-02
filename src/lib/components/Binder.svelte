@@ -85,6 +85,9 @@
   // existing rules for the shortcut
   let rules: Rule[] = $derived(shortcuts.current[shortcut]?.rules || []);
 
+  // recognized screenshot text is not selected anywhere, so its results can only be shown in a popup
+  let ocr: boolean = $derived(!!shortcuts.current[shortcut]?.ocr);
+
   // rule identifier for update
   let ruleId: string = $state('');
 
@@ -103,7 +106,7 @@
       actionId = rule.action;
       displayMode = rule.displayMode || 'both';
       preview = rule.preview || false;
-      outputMode = rule.outputMode;
+      outputMode = ocr && rule.outputMode === 'replace' ? 'popup' : rule.outputMode;
       history = rule.history || false;
       clipboard = rule.clipboard || false;
     } else {
@@ -115,6 +118,10 @@
       } else {
         caseId = '';
         actionId = 'copy';
+      }
+      // the same action keeps the options chosen for the previous shortcut
+      if (ocr && outputMode === 'replace') {
+        outputMode = 'popup';
       }
     }
     modal.show();
@@ -142,7 +149,7 @@
       untrack(() => {
         displayMode = 'both';
         preview = false;
-        outputMode = selectedAction.noResult ? undefined : selectedAction.promptMode ? 'popup' : 'replace';
+        outputMode = selectedAction.noResult ? undefined : selectedAction.promptMode || ocr ? 'popup' : 'replace';
         history = !selectedAction.builtIn;
         clipboard = false;
       });
@@ -510,7 +517,7 @@
               label={m.replace_selection()}
               labelClass="text-sm"
               radioClass="radio-sm"
-              disabled={selectedAction?.noResult || selectedAction?.promptMode}
+              disabled={ocr || selectedAction?.noResult || selectedAction?.promptMode}
               onclick={(event) => {
                 if (outputMode === 'replace') {
                   event.preventDefault();
@@ -528,7 +535,7 @@
               radioClass="radio-sm"
               disabled={selectedAction?.noResult}
               onclick={(event) => {
-                if (!actionId.startsWith(PROMPT_MARK) && outputMode === 'popup') {
+                if (!ocr && !actionId.startsWith(PROMPT_MARK) && outputMode === 'popup') {
                   event.preventDefault();
                   outputMode = undefined;
                 }
