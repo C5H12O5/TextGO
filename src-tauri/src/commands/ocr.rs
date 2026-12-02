@@ -138,15 +138,18 @@ fn recognize_system(image: &[u8]) -> Result<OcrResult, AppError> {
     }
 }
 
-/// Join OCR words, omitting the spaces some engines insert between CJK characters.
+/// Join OCR words, omitting the spaces some engines insert between Chinese and Japanese characters.
+///
+/// Korean separates words with spaces, so Hangul keeps them.
 #[cfg(any(target_os = "windows", test))]
 fn join_words<S: AsRef<str>>(words: &[S]) -> String {
     fn is_cjk(c: char) -> bool {
         matches!(c,
-            '\u{2E80}'..='\u{9FFF}'   // CJK radicals, kana, unified ideographs
-            | '\u{AC00}'..='\u{D7AF}' // Hangul syllables
+            '\u{2E80}'..='\u{312F}'   // CJK radicals, punctuation, kana, Bopomofo
+            | '\u{3190}'..='\u{9FFF}' // kanbun, strokes, kana extensions, unified ideographs
             | '\u{F900}'..='\u{FAFF}' // CJK compatibility ideographs
-            | '\u{FF00}'..='\u{FFEF}' // full-width forms
+            | '\u{FF00}'..='\u{FF9F}' // full-width forms and half-width kana
+            | '\u{FFE0}'..='\u{FFEF}' // full-width symbols
         )
     }
 
@@ -308,9 +311,22 @@ mod vision {
             let request = VNRecognizeTextRequest::new();
             request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
             request.setUsesLanguageCorrection(true);
-            // SAFETY: the request is fully initialized and not shared across threads
-            if let Ok(supported) = unsafe { request.supportedRecognitionLanguagesAndReturnError() }
-            {
+            // the instance query exists from macOS 12; calling it on macOS 11 raises an
+            // Objective-C exception, so older systems ask the class for this revision instead
+            let supported = if available!(macos = 12.0) {
+                // SAFETY: the request is fully initialized and not shared across threads
+                unsafe { request.supportedRecognitionLanguagesAndReturnError() }
+            } else {
+                // SAFETY: plain class query with the level and revision this request uses
+                #[allow(deprecated)]
+                unsafe {
+                    VNRecognizeTextRequest::supportedRecognitionLanguagesForTextRecognitionLevel_revision_error(
+                        VNRequestTextRecognitionLevel::Accurate,
+                        request.revision(),
+                    )
+                }
+            };
+            if let Ok(supported) = supported {
                 let supported: Vec<String> = supported.iter().map(|l| l.to_string()).collect();
                 let languages: Vec<Retained<NSString>> = PREFERRED_LANGUAGES
                     .iter()
@@ -510,5 +526,9 @@ mod tests {
         assert_eq!(join_words(&["Hello", "world"]), "Hello world");
         assert_eq!(join_words(&["使用", "OCR", "识别"]), "使用OCR识别");
         assert_eq!(join_words(&["", "a", "b"]), "a b");
+        // Korean words keep their spaces; Japanese still joins like Chinese
+        assert_eq!(join_words(&["안녕하세요", "세계"]), "안녕하세요 세계");
+        assert_eq!(join_words(&["ㄱㄴ", "ㄷ"]), "ㄱㄴ ㄷ");
+        assert_eq!(join_words(&["こんにちは", "世界"]), "こんにちは世界");
     }
 }

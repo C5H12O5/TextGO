@@ -1,4 +1,4 @@
-use super::pin::{dismiss_pin, is_current_pin, is_pin_open, show_pin};
+use super::pin::{dismiss_pin, is_current_pin, is_pin_open, pin_source_app_id, show_pin};
 use super::tray::localized_message;
 use super::window::monitor_at;
 use crate::error::AppError;
@@ -202,7 +202,11 @@ pub fn report_ocr_error(app: &AppHandle, message: impl Into<String>) {
 ///
 /// The monitor under the mouse is grabbed first, so releasing the selection only crops
 /// an image that is already in memory.
-pub fn start_capture(app: &AppHandle, shortcut: String, app_id: String) -> Result<(), AppError> {
+pub fn start_capture(
+    app: &AppHandle,
+    shortcut: String,
+    mut app_id: String,
+) -> Result<(), AppError> {
     // a released selection is still being pinned; it finishes within half a second
     if CAPTURE_PINNING.load(Ordering::Relaxed) {
         debug!("OCR shortcut pressed while a selection is being pinned, ignoring it");
@@ -241,10 +245,18 @@ pub fn start_capture(app: &AppHandle, shortcut: String, app_id: String) -> Resul
     let current_focus = platform::get_focus_target();
     let focus = if is_pin_open() {
         hid_window = true;
+        let pinned_app_id = pin_source_app_id();
         let pinned_focus = dismiss_pin(app);
         match current_focus {
             Some(target) if !platform::is_own_focus_target(target) => Some(target),
-            _ => pinned_focus,
+            _ => {
+                // the shortcut was read with TextGO in front, so rules match the application
+                // the pinned capture came from, which is also where its output goes
+                if let Some(pinned_app_id) = pinned_app_id {
+                    app_id = pinned_app_id;
+                }
+                pinned_focus
+            }
         }
     } else {
         current_focus
@@ -258,6 +270,8 @@ pub fn start_capture(app: &AppHandle, shortcut: String, app_id: String) -> Resul
     }
 
     CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
+    // earlier shortcuts still matching or running must not show a toolbar or send output now
+    let _ = app.emit_to("main", "capture-started", ());
     let generation = {
         let _session = CAPTURE_SESSION.lock()?;
         CAPTURE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1
@@ -517,7 +531,7 @@ async fn pin_selection(
     // show the pin below the overlay and wait until it has painted the image
     let (ready, painted) = tokio::sync::oneshot::channel();
     *PIN_READY.lock()? = Some((capture_id, ready));
-    show_pin(app, capture_id, region, focus)?;
+    show_pin(app, capture_id, region, focus, app_id.clone())?;
     if tokio::time::timeout(Duration::from_millis(PIN_READY_TIMEOUT_MS), painted)
         .await
         .is_err()

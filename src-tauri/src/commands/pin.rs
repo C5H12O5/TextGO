@@ -20,6 +20,8 @@ struct PinState {
     capture_id: u64,
     // application that had focus before the OCR shortcut, restored before actions run
     focus: Option<FocusTarget>,
+    // identifier of that application, which app-specific rules are matched against
+    app_id: String,
     // where the pin was last placed, in window placement coordinates (logical points on
     // macOS, physical pixels on Windows), which are also enigo's mouse coordinates;
     // kept here because macOS applies window moves later, so reading them back is stale
@@ -47,6 +49,7 @@ pub fn show_pin(
     capture_id: u64,
     region: CaptureRegion,
     focus: Option<FocusTarget>,
+    app_id: String,
 ) -> Result<(), AppError> {
     let window = app
         .get_webview_window(PIN_WINDOW)
@@ -56,6 +59,7 @@ pub fn show_pin(
     *PIN_STATE.lock()? = Some(PinState {
         capture_id,
         focus,
+        app_id,
         frame: region,
     });
     place_pin_window(app, region.x, region.y)?;
@@ -115,6 +119,11 @@ pub fn get_pinned_capture() -> Option<u64> {
         .map(|state| state.capture_id)
 }
 
+/// Identifier of the application the pinned capture was taken from.
+pub fn pin_source_app_id() -> Option<String> {
+    Some(PIN_STATE.lock().ok()?.as_ref()?.app_id.clone())
+}
+
 /// Application that had focus when the pinned capture was started.
 pub fn pin_source_focus() -> Option<FocusTarget> {
     PIN_STATE.lock().ok()?.as_ref()?.focus
@@ -135,11 +144,31 @@ fn contains(frame: CaptureRegion, x: f64, y: f64) -> bool {
     x >= left && x <= left + frame.width as f64 && y >= top && y <= top + frame.height as f64
 }
 
+/// Take the pinned capture's state, only if it is `capture_id` when one is given.
+///
+/// Checking and taking under one lock keeps a request for a replaced capture from closing
+/// the capture that replaced it.
+fn take_pin(capture_id: Option<u64>) -> Option<PinState> {
+    let mut state = PIN_STATE.lock().ok()?;
+    match capture_id {
+        Some(id) if state.as_ref().is_none_or(|s| s.capture_id != id) => None,
+        _ => state.take(),
+    }
+}
+
 /// Close the pin window and the toolbar docked to it.
 ///
 /// Returns the focus target saved for the closed capture.
 pub fn dismiss_pin(app: &AppHandle) -> Option<FocusTarget> {
-    let state = PIN_STATE.lock().ok().and_then(|mut state| state.take());
+    let state = take_pin(None);
+    release_pin(app, state.as_ref().map(|state| state.capture_id));
+    state.and_then(|state| state.focus)
+}
+
+/// Hide the pin window and the toolbar docked to it, and release the capture image.
+///
+/// `capture_id` is the capture that was pinned, if any; the main window then forgets its text.
+fn release_pin(app: &AppHandle, capture_id: Option<u64>) {
     clear_captured_image();
 
     #[cfg(target_os = "macos")]
@@ -158,6 +187,13 @@ pub fn dismiss_pin(app: &AppHandle) -> Option<FocusTarget> {
         let _ = window.hide();
     }
     let _ = app.emit_to(PIN_WINDOW, "hide-pin", ());
+    if let Some(capture_id) = capture_id {
+        let _ = app.emit_to(
+            "main",
+            "pin-closed",
+            serde_json::json!({ "captureId": capture_id }),
+        );
+    }
 
     if TOOLBAR_DOCKED.swap(false, Ordering::Relaxed) {
         if let Some(toolbar) = app.get_webview_window("toolbar") {
@@ -165,8 +201,16 @@ pub fn dismiss_pin(app: &AppHandle) -> Option<FocusTarget> {
             let _ = toolbar.close();
         }
     }
+}
 
-    state.and_then(|state| state.focus)
+/// Result of a request to close the pinned capture.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedPin {
+    /// Whether this request closed the capture; false if it was already closed or replaced.
+    closed: bool,
+    /// Whether keyboard focus is back in the application the capture was taken from.
+    focus_restored: bool,
 }
 
 /// Close the pinned capture.
@@ -175,31 +219,51 @@ pub fn dismiss_pin(app: &AppHandle) -> Option<FocusTarget> {
 /// With `restore_focus`, wait until the source application has keyboard focus again,
 /// so that pasted results reach it instead of TextGO.
 ///
-/// Returns whether a pinned capture was closed, so callers can drop work for one the user
-/// already dismissed.
+/// Reports whether this request closed the capture, so callers can drop work for one the user
+/// already dismissed, and whether focus was restored, so keyboard output is never sent to
+/// whatever application happens to be in front instead.
 #[tauri::command]
 pub async fn close_pin(
     app: AppHandle,
     capture_id: Option<u64>,
     restore_focus: Option<bool>,
-) -> Result<bool, AppError> {
-    let open = match capture_id {
-        Some(id) => is_current_pin(id),
-        None => is_pin_open(),
+) -> Result<ClosedPin, AppError> {
+    let Some(state) = take_pin(capture_id) else {
+        return Ok(ClosedPin {
+            closed: false,
+            focus_restored: false,
+        });
     };
-    if !open {
-        return Ok(false);
-    }
-    let focus = dismiss_pin(&app);
-    if restore_focus.unwrap_or(false) {
-        if let Some(target) = focus {
-            if let Err(error) = restore_focus_target(target).await {
-                // the action can still run, e.g. a popup or copy does not need the source app
-                log::warn!("Failed to restore focus after closing pin: {}", error);
-            }
+    release_pin(&app, Some(state.capture_id));
+    let focus_restored = if restore_focus.unwrap_or(false) {
+        restore_pin_source(state.focus, restore_focus_target).await
+    } else {
+        false
+    };
+    Ok(ClosedPin {
+        closed: true,
+        focus_restored,
+    })
+}
+
+/// Give focus back to the application a capture was taken from.
+async fn restore_pin_source<Restore, Restored>(focus: Option<FocusTarget>, restore: Restore) -> bool
+where
+    Restore: FnOnce(FocusTarget) -> Restored,
+    Restored: std::future::Future<Output = Result<(), AppError>>,
+{
+    let Some(target) = focus else {
+        log::warn!("No source application was saved for the closed pin");
+        return false;
+    };
+    match restore(target).await {
+        Ok(()) => true,
+        Err(error) => {
+            // a popup or copy can still run; keyboard output must not
+            log::warn!("Failed to restore focus after closing pin: {}", error);
+            false
         }
     }
-    Ok(true)
 }
 
 /// Pin position at the start of a drag.
@@ -260,6 +324,46 @@ pub fn move_pin(app: AppHandle, x: f64, y: f64) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_replaced_capture_keeps_the_current_pin() {
+        let frame = CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        *PIN_STATE.lock().unwrap() = Some(PinState {
+            capture_id: 2,
+            focus: None,
+            app_id: String::new(),
+            frame,
+        });
+        assert!(take_pin(Some(1)).is_none());
+        assert!(is_current_pin(2));
+        assert_eq!(take_pin(Some(2)).map(|state| state.capture_id), Some(2));
+        assert!(!is_pin_open());
+        assert!(take_pin(Some(2)).is_none());
+    }
+
+    #[test]
+    fn focus_counts_as_restored_only_when_the_source_was_activated() {
+        let restore =
+            |result: Result<(), AppError>| move |_target: FocusTarget| std::future::ready(result);
+        let source = FocusTarget::default();
+        assert!(tauri::async_runtime::block_on(restore_pin_source(
+            Some(source),
+            restore(Ok(()))
+        )));
+        assert!(!tauri::async_runtime::block_on(restore_pin_source(
+            Some(source),
+            restore(Err("source quit".into()))
+        )));
+        assert!(!tauri::async_runtime::block_on(restore_pin_source(
+            None,
+            restore(Ok(()))
+        )));
+    }
 
     #[test]
     fn pin_hit_testing_includes_the_edges() {

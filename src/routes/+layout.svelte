@@ -65,6 +65,9 @@
     if (currentWindow.label === 'main') {
       return;
     }
+    // getLocale() reads the shared storage, so it already returns the new language when the
+    // storage event arrives; compare with the language this page was rendered in instead
+    const renderedLocale = getLocale();
     let active = true;
     let waitingForHide = false;
     const reloadWhenHidden = () => {
@@ -73,7 +76,7 @@
       }
     };
     const followLocale = async (event: StorageEvent) => {
-      if (event.key !== localStorageKey || !event.newValue || event.newValue === getLocale()) {
+      if (event.key !== localStorageKey || !event.newValue || event.newValue === renderedLocale) {
         return;
       }
       // reload a hidden window now; one on screen (a pinned screenshot, a popup reply)

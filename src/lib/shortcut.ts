@@ -92,9 +92,12 @@ export class Manager {
           this.pendingCapture = undefined;
           await this.handleShortcutEvent(shortcut, selection, appId, createExecutionGuard());
         });
+        // a screenshot OCR shortcut supersedes earlier gestures as soon as its selection starts
+        await listen('capture-started', () => this.supersedeGestures());
         // listen for regions captured by screenshot OCR shortcuts
         await listen('ocr', async (event) => {
           const payload = event.payload as { shortcut: string; appId?: string; captureId: number };
+          this.supersedeGestures();
           await this.handleCaptureEvent(payload.shortcut, payload.appId ?? '', payload.captureId);
         });
         // listen for the toolbar OCR button
@@ -110,6 +113,8 @@ export class Manager {
             });
           }
         });
+        // a closed pin's text and matched rules are no longer needed
+        await listen<{ captureId: number }>('pin-closed', (event) => this.releaseCapture(event.payload.captureId));
         // a pin page that loaded after recognition started asks for what it missed
         await listen<{ captureId: number }>('pin-ocr-request', async (event) => {
           const result = this.pinResult;
@@ -122,6 +127,19 @@ export class Manager {
       } catch (error) {
         console.error(`Failed to initialize shortcut event listener: ${error}`);
       }
+    }
+  }
+
+  /**
+   * Invalidate earlier shortcut gestures, so their pending matching or output cannot take the
+   * toolbar from a screenshot or type into another application.
+   */
+  private supersedeGestures(): void {
+    this.pendingCapture = undefined;
+    try {
+      createExecutionGuard();
+    } catch (error) {
+      console.error(`Failed to supersede earlier shortcuts: ${error}`);
     }
   }
 
@@ -165,6 +183,21 @@ export class Manager {
   private pinResult: ({ captureId: number } & Record<string, unknown>) | null = null;
 
   /**
+   * Forget a capture whose pin was closed, including its cached text and matched rules.
+   * Recognition still running for it then finds it is no longer current.
+   *
+   * @param captureId - capture whose pin was closed
+   */
+  private releaseCapture(captureId: number): void {
+    if (this.capture?.captureId !== captureId) {
+      return;
+    }
+    this.capture = null;
+    this.captureStatus = null;
+    this.pinResult = null;
+  }
+
+  /**
    * Send recognition state to the pin window, keeping it for a pin page that loads later.
    *
    * @param payload - recognition state for one capture
@@ -198,6 +231,9 @@ export class Manager {
     };
     try {
       await shortcuts.ready;
+      if (!isCurrent()) {
+        return;
+      }
       await report({ status: 'recognizing' });
       await this.sendToPin({ captureId, recognizing: true });
       let result: OcrResult;
@@ -208,8 +244,11 @@ export class Manager {
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`Screenshot OCR failed: ${reason}`);
-        await report({ status: 'error', error: reason });
-        await this.sendToPin({ captureId, error: reason });
+        // a failure for a replaced screenshot must not displace the current one's cached result
+        if (isCurrent()) {
+          await report({ status: 'error', error: reason });
+          await this.sendToPin({ captureId, error: reason });
+        }
         return;
       }
       if (!isCurrent()) {
@@ -232,7 +271,9 @@ export class Manager {
       }
     } catch (error) {
       console.error(`Failed to recognize screenshot: ${error}`);
-      await report({ status: 'error', error: String(error) });
+      if (isCurrent()) {
+        await report({ status: 'error', error: String(error) });
+      }
     } finally {
       if (this.recognizingCapture === captureId) {
         this.recognizingCapture = null;

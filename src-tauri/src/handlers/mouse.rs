@@ -138,6 +138,13 @@ pub fn handle_mouse_event(event: Event) {
         if is_triple_click_tracked() {
             cancel_pending_click(true);
         }
+        // keep the physical Shift state, e.g. when an OCR shortcut's letter key is released
+        // first and Shift only over the selector; a stale Shift turns later clicks into Shift+Click
+        match event.event_type {
+            EventType::KeyPress(Key::ShiftLeft | Key::ShiftRight) => SHIFT_PRESSED.set(true),
+            EventType::KeyRelease(Key::ShiftLeft | Key::ShiftRight) => SHIFT_PRESSED.set(false),
+            _ => (),
+        }
         return;
     }
 
@@ -1223,6 +1230,33 @@ mod tests {
                 assert!(!is_manual_copy_key(Key::KeyV, windows, automatic));
             }
         }
+    }
+
+    #[test]
+    fn shift_released_during_a_screen_selection_is_not_kept() {
+        let _test = lock_shared_state();
+        let key_event = |event_type| Event {
+            time: SystemTime::now(),
+            unicode: None,
+            event_type,
+            platform_code: 0,
+            position_code: 0,
+            usb_hid: 0,
+            extra_data: 0,
+        };
+        // Shift was down when the OCR shortcut fired, then released over the selector
+        SHIFT_PRESSED.set(true);
+        CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
+        handle_mouse_event(key_event(EventType::KeyRelease(Key::ShiftLeft)));
+        let released = !SHIFT_PRESSED.get();
+        handle_mouse_event(key_event(EventType::KeyPress(Key::ShiftRight)));
+        let pressed = SHIFT_PRESSED.get();
+        handle_mouse_event(key_event(EventType::KeyRelease(Key::ShiftRight)));
+        CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+        assert!(released);
+        assert!(pressed);
+        assert!(!SHIFT_PRESSED.get());
+        assert_eq!(take_selection_gesture(), None);
     }
 
     #[test]

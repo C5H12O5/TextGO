@@ -342,15 +342,19 @@
    * Setup toolbar with given rules and selection.
    *
    * @param data - toolbar setup data
+   * @param requestId - selection request this setup belongs to; a newer one discards it
    * @returns whether the toolbar window should be shown
    */
-  async function setup(data: {
-    rules: Rule[];
-    selection: string;
-    mouse?: boolean;
-    docked?: boolean;
-    capture?: { captureId: number; recognize: boolean };
-  }): Promise<boolean> {
+  async function setup(
+    data: {
+      rules: Rule[];
+      selection: string;
+      mouse?: boolean;
+      docked?: boolean;
+      capture?: { captureId: number; recognize: boolean };
+    },
+    requestId: number
+  ): Promise<boolean> {
     menuMode = false;
     docked = data?.docked ?? false;
     capture = null;
@@ -379,7 +383,13 @@
       return true;
     }
 
-    await loadActions(data.rules, data.selection);
+    const loaded = await loadActions(data.rules, data.selection);
+    if (requestId !== selectionRequestId) {
+      // a newer selection owns the toolbar; its own setup decides what is shown
+      return false;
+    }
+    actions = loaded.actions;
+    selection = loaded.selection;
     if (actions.length === 0) {
       return false;
     }
@@ -409,10 +419,13 @@
   /**
    * Map rules to toolbar actions and render their previews for the selected text.
    *
+   * Previews can be slow, so callers publish the result only if their request is still current.
+   *
    * @param rules - matched rules
    * @param text - selected or recognized text
+   * @returns actions with their final labels, and the text they act on
    */
-  async function loadActions(rules: Rule[], text: string) {
+  async function loadActions(rules: Rule[], text: string): Promise<{ actions: Action[]; selection: string }> {
     const loaded = rules.map(mapToAction).filter((a) => !!a);
     const loadedText = text || '';
 
@@ -429,9 +442,7 @@
       }
     }
 
-    // show the actions only once their labels are final, so a visible toolbar is resized once
-    actions = loaded;
-    selection = loadedText;
+    return { actions: loaded, selection: loadedText };
   }
 
   // keep the pin's stroke in sync with the options row
@@ -900,6 +911,8 @@
   async function executeAction(action: Action) {
     const requestId = selectionRequestId;
     const selectedText = selection;
+    // the pinned screenshot this action was chosen for
+    const pinnedCapture = docked ? (capture?.captureId ?? null) : null;
     try {
       const isCurrent = createExecutionGuard();
       autoHideReady = false;
@@ -912,9 +925,24 @@
       }
       // hide the toolbar window
       await currentWindow.hide();
-      if (docked) {
+      if (pinnedCapture !== null) {
         // close the pinned capture and give focus back to the source application before output
-        await invoke('close_pin', { restoreFocus: true });
+        const result = await invoke<{ closed: boolean; focusRestored: boolean }>('close_pin', {
+          captureId: pinnedCapture,
+          restoreFocus: true
+        });
+        // the capture was dismissed or replaced while the action started
+        if (!result.closed || !isCurrent() || requestId !== selectionRequestId) {
+          return;
+        }
+        // replacing text and scripts (which may type) would reach whatever application is in front
+        if (
+          !result.focusRestored &&
+          (action.rule.outputMode === 'replace' || action.rule.action.startsWith(SCRIPT_MARK))
+        ) {
+          console.warn(`Skipped ${action.rule.action}: the source application could not be focused`);
+          return;
+        }
       }
 
       if (action.rule.preview) {
@@ -965,13 +993,17 @@
   onMount(() => {
     // listen to window show/hide events
     const unlistenWindowShow = listen<string>('show-toolbar', (event) => {
-      selectionRequestId += 1;
+      const requestId = ++selectionRequestId;
       autoHideReady = false;
       pointerInside = false;
       clearAutoHideTimer();
       initialized = false;
-      setup(JSON.parse(event.payload))
+      setup(JSON.parse(event.payload), requestId)
         .then(async (showToolbar) => {
+          // a newer selection took over while this one was being set up
+          if (requestId !== selectionRequestId) {
+            return;
+          }
           if (!showToolbar) {
             await currentWindow.hide();
             return;
@@ -1009,10 +1041,18 @@
         return;
       }
       if (status === 'done') {
-        await loadActions(rules ?? [], text ?? '');
-        if (capture?.captureId !== captureId) {
+        // a replayed result for a capture that already shows its actions changes nothing
+        if (capture.status === 'done') {
           return;
         }
+        const requestId = selectionRequestId;
+        const loaded = await loadActions(rules ?? [], text ?? '');
+        // another capture or selection may have taken the toolbar during the previews
+        if (requestId !== selectionRequestId || capture?.captureId !== captureId) {
+          return;
+        }
+        actions = loaded.actions;
+        selection = loaded.selection;
       }
       capture.status = status;
       capture.error = error ?? '';

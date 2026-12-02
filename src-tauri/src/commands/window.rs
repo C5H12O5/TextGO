@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, Position, WebviewWindow,
 };
@@ -173,10 +173,13 @@ pub fn toggle_main_window(app: AppHandle) {
 /// Navigate to a specific page in the main window.
 #[tauri::command]
 pub fn navigate_to(app: AppHandle, url: String) {
-    if let Some(window) = show_window(&app, "main") {
-        // emit page navigation event
-        let _ = window.emit("goto", url);
+    if let Some(window) = app.get_webview_window("main") {
+        // a stalled load restarts at the destination; a loaded page navigates itself
+        if !reload_unfinished_main_page(&window, Some(&url)) {
+            let _ = window.emit("goto", url);
+        }
     }
+    show_window(&app, "main");
 }
 
 /// Mark popup window as initialized.
@@ -716,6 +719,12 @@ fn position_window_near_cursor(window: &WebviewWindow, mouse: bool) -> Result<()
 /// later as a blank window that never recovers.
 static MAIN_PAGE_LOADED: AtomicBool = AtomicBool::new(false);
 
+/// When the main window's current load started, or was first found unfinished.
+static MAIN_PAGE_WAITING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+// how long a main page may take to load before showing the window loads it again
+const MAIN_PAGE_STALL: Duration = Duration::from_secs(10);
+
 /// Record page loads of every window.
 ///
 /// A reload (a language change, or the dev server) runs a page's startup again, so the toolbar
@@ -729,26 +738,58 @@ pub fn track_page_load(webview: &tauri::Webview, payload: &tauri::webview::PageL
         payload.url()
     );
     match webview.label() {
-        "main" => MAIN_PAGE_LOADED.store(loaded, Ordering::Relaxed),
+        "main" => {
+            MAIN_PAGE_LOADED.store(loaded, Ordering::Relaxed);
+            if let Ok(mut since) = MAIN_PAGE_WAITING_SINCE.lock() {
+                *since = (!loaded).then(Instant::now);
+            }
+        }
         "toolbar" if !loaded => TOOLBAR_INITIALIZED.store(false, Ordering::Relaxed),
         "popup" if !loaded => POPUP_INITIALIZED.store(false, Ordering::Relaxed),
         _ => {}
     }
 }
 
-/// Load the main window's page again if it never finished loading.
-fn reload_unfinished_main_page(window: &WebviewWindow) {
+/// Whether a main page load that began at `since` has taken long enough to count as stalled.
+///
+/// Startup shows the main window before its first load can finish, so a load only counts as
+/// stalled once it has run for `MAIN_PAGE_STALL`; one never seen starting is timed from now.
+fn main_page_stalled(since: &mut Option<Instant>, now: Instant) -> bool {
+    let started = *since.get_or_insert(now);
+    if now.duration_since(started) < MAIN_PAGE_STALL {
+        return false;
+    }
+    // the new load gets the same time before it can be restarted again
+    *since = Some(now);
+    true
+}
+
+/// Load the main window's page again if its load has stalled.
+///
+/// With `destination`, the new load opens that route, because a page that is still loading
+/// cannot receive a navigation event. Returns whether the page was loaded again.
+fn reload_unfinished_main_page(window: &WebviewWindow, destination: Option<&str>) -> bool {
     if MAIN_PAGE_LOADED.load(Ordering::Relaxed) {
-        return;
+        return false;
+    }
+    let stalled = MAIN_PAGE_WAITING_SINCE
+        .lock()
+        .map(|mut since| main_page_stalled(&mut since, Instant::now()))
+        .unwrap_or(false);
+    if !stalled {
+        return false;
     }
     // navigating restarts a load that is stuck; a page that never started has nothing to go back to
     let result = match window.url() {
         Ok(url) if url.scheme() != "about" => {
+            let target = destination
+                .and_then(|route| url.join(route).ok())
+                .unwrap_or(url);
             log::warn!(
                 "Main window page never finished loading, loading {} again",
-                url
+                target
             );
-            window.navigate(url)
+            window.navigate(target)
         }
         _ => {
             log::warn!("Main window page never finished loading, reloading it");
@@ -757,14 +798,16 @@ fn reload_unfinished_main_page(window: &WebviewWindow) {
     };
     if let Err(error) = result {
         log::error!("Failed to reload main window: {}", error);
+        return false;
     }
+    true
 }
 
 /// Show and focus window.
 pub fn show_window(app: &AppHandle, label: &str) -> Option<WebviewWindow> {
     if let Some(window) = app.get_webview_window(label) {
         if label == "main" {
-            reload_unfinished_main_page(&window);
+            reload_unfinished_main_page(&window, None);
         }
         if window.is_minimized().unwrap_or(false) {
             // unminimize
@@ -894,6 +937,27 @@ mod tests {
         );
         assert_eq!(x, 600.0 + (800.0 - 420.0) / 2.0);
         assert_eq!(y, 600.0 + (DOCKED_TOOLBAR_GAP - TOOLBAR_INSET) * 2.0);
+    }
+
+    #[test]
+    fn main_page_counts_as_stalled_only_after_loading_for_a_while() {
+        let start = Instant::now();
+        // showing the window during startup never restarts the first load
+        let mut since = None;
+        assert!(!main_page_stalled(&mut since, start));
+        assert_eq!(since, Some(start));
+        assert!(!main_page_stalled(
+            &mut since,
+            start + MAIN_PAGE_STALL - Duration::from_millis(1)
+        ));
+        // a load still unfinished after the stall time is restarted once, then timed again
+        let later = start + MAIN_PAGE_STALL;
+        assert!(main_page_stalled(&mut since, later));
+        assert_eq!(since, Some(later));
+        assert!(!main_page_stalled(
+            &mut since,
+            later + Duration::from_secs(1)
+        ));
     }
 
     #[test]
