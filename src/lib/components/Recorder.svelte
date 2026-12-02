@@ -14,7 +14,9 @@
 
   // modal dialog
   let modal: Modal;
-  export const showModal = () => {
+  let title = $state(m.keyboard_shortcut());
+  export const showModal = (modalTitle = m.keyboard_shortcut()) => {
+    title = modalTitle;
     startRecording();
     modal.show();
   };
@@ -158,7 +160,7 @@
   });
 </script>
 
-<Modal maxWidth="28rem" icon={StackPlusIcon} title={m.keyboard_shortcut()} bind:this={modal} onclose={stopRecording}>
+<Modal maxWidth="28rem" icon={StackPlusIcon} {title} bind:this={modal} onclose={stopRecording}>
   <fieldset class="fieldset gap-4 py-4">
     <div class="flex items-center justify-center">
       <div class="flex min-h-10 min-w-40 items-center gap-1 rounded-box border-2 border-primary px-3">

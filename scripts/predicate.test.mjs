@@ -45,6 +45,7 @@ function fixture(predicates = [], onInvoke, realExecutor = false) {
     shortcuts: { current: {}, ready: Promise.resolve() },
     toolbarPositionOffsetX: { ready: Promise.resolve() },
     toolbarPositionOffsetY: { ready: Promise.resolve() },
+    ocrAutoRecognize: { current: true, ready: Promise.resolve() },
     nodePath: { current: '/configured/node' },
     denoPath: { current: '/configured/deno' }
   };
@@ -62,7 +63,9 @@ function fixture(predicates = [], onInvoke, realExecutor = false) {
   const modules = new Map();
   const load = (id) => {
     if (id === '$lib/stores.svelte') return stores;
-    if (id === '$lib/paraglide/messages') return { m: new Proxy({}, { get: (_, key) => () => key }) };
+    if (id === '$lib/paraglide/messages' || id === './paraglide/messages') {
+      return { m: new Proxy({}, { get: (_, key) => () => key }) };
+    }
     if (id.startsWith('phosphor-svelte/lib/')) return { default() {} };
     if (id === '@tauri-apps/api/core') {
       return {
@@ -75,7 +78,10 @@ function fixture(predicates = [], onInvoke, realExecutor = false) {
     }
     if (id === '@tauri-apps/plugin-http') return { fetch: async () => ({ ok: true }) };
     if (id === '@tauri-apps/api/window') return { getCurrentWindow: () => ({ label: 'main' }) };
-    if (id === '@tauri-apps/api/event') return { listen: async (event, handler) => listeners.set(event, handler) };
+    if (id === '@tauri-apps/api/event') {
+      return { listen: async (event, handler) => listeners.set(event, handler), emitTo: async () => {} };
+    }
+    if (id === '@tauri-apps/plugin-dialog') return { message: async () => {} };
     if (id === '@tauri-apps/plugin-opener') return {};
     if (id === './helpers' || id === '$lib/helpers') {
       const constants = createContext({ ...load('$lib/constants') });

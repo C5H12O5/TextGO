@@ -31,6 +31,7 @@
   import PowerIcon from 'phosphor-svelte/lib/PowerIcon';
   import ProhibitIcon from 'phosphor-svelte/lib/ProhibitIcon';
   import ProhibitInsetIcon from 'phosphor-svelte/lib/ProhibitInsetIcon';
+  import ScanIcon from 'phosphor-svelte/lib/ScanIcon';
   import SparkleIcon from 'phosphor-svelte/lib/SparkleIcon';
   import TrashIcon from 'phosphor-svelte/lib/TrashIcon';
   import WarningIcon from 'phosphor-svelte/lib/WarningIcon';
@@ -55,33 +56,39 @@
   // source shortcut for the shared keyboard recorder
   let recordingSource = '';
 
+  // whether the shared keyboard recorder registers a screenshot OCR shortcut
+  let recordingOcr = false;
+
   /**
    * Record a new shortcut, optionally copying rules from another group.
    *
    * @param source - source shortcut to copy
+   * @param ocr - whether the recorded keys start a screenshot OCR selection
    */
-  function showRecorder(source = '') {
+  function showRecorder(source = '', ocr = false) {
     recordingSource = source;
+    recordingOcr = ocr;
     dropdownOpen = null;
-    recorder.showModal();
+    recorder.showModal(ocr ? m.screenshot_ocr_shortcut() : undefined);
   }
 
   /**
-   * Toggle the shortcut picker or open the recorder when only keyboard shortcuts remain.
+   * Toggle the shortcut picker.
    *
    * @param source - source shortcut to copy
    */
   function toggleDropdown(source = '') {
-    if (
-      shortcuts.current[DRAG_SHORTCUT] &&
-      shortcuts.current[DBCLICK_SHORTCUT] &&
-      shortcuts.current[TRIPLE_CLICK_SHORTCUT] &&
-      shortcuts.current[SHIFT_CLICK_SHORTCUT]
-    ) {
-      showRecorder(source);
-    } else {
-      dropdownOpen = dropdownOpen === source ? null : source;
-    }
+    dropdownOpen = dropdownOpen === source ? null : source;
+  }
+
+  /**
+   * Format a shortcut group for titles, marking screenshot OCR shortcuts.
+   *
+   * @param shortcut - shortcut string
+   */
+  function formatGroup(shortcut: string) {
+    const formatted = formatShortcut(shortcut);
+    return shortcuts.current[shortcut]?.ocr ? `${m.screenshot_ocr()} ${formatted}` : formatted;
   }
 
   /**
@@ -89,8 +96,9 @@
    *
    * @param shortcut - shortcut string to register
    * @param source - source shortcut whose rules should be copied
+   * @param ocr - whether the keyboard shortcut starts a screenshot OCR selection
    */
-  async function register(shortcut: string, source = '') {
+  async function register(shortcut: string, source = '', ocr = false) {
     dropdownOpen = null;
     if (!shortcut || (source && !shortcuts.current[source])) {
       return;
@@ -108,16 +116,20 @@
       shortcut
     }));
 
-    // register new shortcut
+    // register new shortcut; OCR results are shown in the toolbar by default
     shortcuts.current[shortcut] = {
-      mode: isMouseShortcut(shortcut) ? 'toolbar' : 'quiet',
-      rules
+      mode: isMouseShortcut(shortcut) || ocr ? 'toolbar' : 'quiet',
+      rules,
+      ...(ocr ? { ocr: true } : {})
     };
 
     try {
-      // one rule is enough to register the whole shortcut group with the backend
+      // one rule is enough to register the whole shortcut group with the backend;
+      // screenshot OCR works without rules, so its keys are registered right away
       if (rules.length > 0) {
         await manager.register(rules[0]);
+      } else if (ocr) {
+        await manager.registerKeys(shortcut);
       }
     } catch (error) {
       delete shortcuts.current[shortcut];
@@ -157,6 +169,7 @@
    * @param shortcut - shortcut string
    */
   function shortcutHint(shortcut: string) {
+    if (shortcuts.current[shortcut]?.ocr) return m.screenshot_ocr_hint();
     if (shortcut === DRAG_SHORTCUT) return m.mouse_drag_hint();
     if (shortcut === DBCLICK_SHORTCUT) return m.mouse_dbclick_hint();
     if (shortcut === TRIPLE_CLICK_SHORTCUT) return m.mouse_triple_click_hint();
@@ -233,6 +246,13 @@
         <span class="mx-auto tracking-wider">{m.keyboard_keys()}</span>
       </button>
     </li>
+    <!-- screenshot OCR shortcut option -->
+    <li>
+      <button class="btn px-1 btn-sm" onclick={() => showRecorder(source, true)}>
+        <ScanIcon class="mx-1.75 size-4.5" />
+        <span class="mx-auto tracking-wider">{m.screenshot_ocr()}</span>
+      </button>
+    </li>
   </ul>
 {/snippet}
 
@@ -275,35 +295,49 @@
     {@const mode = shortcuts.current[shortcut].mode}
     {@const rules = shortcuts.current[shortcut].rules}
     {@const disabled = shortcuts.current[shortcut].disabled}
+    {@const ocr = !!shortcuts.current[shortcut].ocr}
     <div data-shortcut={shortcut} in:fly={{ x: -15, duration: 150 }} out:fly={{ x: 15, duration: 150 }}>
       <div class="mt-4 flex items-center border-t border-dashed pt-4 pb-2">
         <Shortcut {shortcut} class={disabled ? 'text-inactive/50' : 'text-shortcut'} />
-        <button
-          class="group ml-4 badge cursor-pointer bg-base-200 transition-all hover:opacity-100"
-          class:opacity-50={disabled}
-          class:opacity-80={!disabled}
-          class:border={mode === 'toolbar'}
-          class:gradient={mode === 'toolbar'}
-          class:shadow-sm={mode === 'toolbar'}
-          class:text-inactive={mode !== 'toolbar'}
-          onclick={() => {
-            // swap shortcut execution mode
-            const s = shortcuts.current[shortcut];
-            s.mode = s.mode === 'toolbar' ? 'quiet' : 'toolbar';
-          }}
-        >
-          <label class="swap swap-rotate group-hover:swap-active">
-            <ArrowsClockwiseIcon weight="bold" class="size-4 swap-on" />
-            <ArrowCircleRightIcon weight="bold" class="size-4 swap-off" />
-          </label>
-          <span class="text-sm">
-            {#if mode === 'toolbar'}
-              {m.toolbar_mode()}
-            {:else}
-              {m.quiet_mode()}
-            {/if}
+        {#if ocr}
+          <!-- screenshot OCR always shows its results in the docked toolbar, so its mode cannot be switched;
+               a flat gray label, a shade deeper than the quiet badge, so it stands apart without looking clickable -->
+          <span
+            class="ml-4 badge border-transparent bg-base-content/8 text-base-content/80"
+            class:opacity-50={disabled}
+            class:opacity-80={!disabled}
+          >
+            <ScanIcon weight="bold" class="size-4" />
+            <span class="text-sm">{m.ocr_mode()}</span>
           </span>
-        </button>
+        {:else}
+          <button
+            class="group ml-4 badge cursor-pointer bg-base-200 transition-all hover:opacity-100"
+            class:opacity-50={disabled}
+            class:opacity-80={!disabled}
+            class:border={mode === 'toolbar'}
+            class:gradient={mode === 'toolbar'}
+            class:shadow-sm={mode === 'toolbar'}
+            class:text-inactive={mode !== 'toolbar'}
+            onclick={() => {
+              // swap shortcut execution mode
+              const s = shortcuts.current[shortcut];
+              s.mode = s.mode === 'toolbar' ? 'quiet' : 'toolbar';
+            }}
+          >
+            <label class="swap swap-rotate group-hover:swap-active">
+              <ArrowsClockwiseIcon weight="bold" class="size-4 swap-on" />
+              <ArrowCircleRightIcon weight="bold" class="size-4 swap-off" />
+            </label>
+            <span class="text-sm">
+              {#if mode === 'toolbar'}
+                {m.toolbar_mode()}
+              {:else}
+                {m.quiet_mode()}
+              {/if}
+            </span>
+          </button>
+        {/if}
         <!-- Power's visible bounds sit 4 units below center in its 256-unit SVG viewBox. -->
         <Button
           icon={disabled ? PowerIcon : ProhibitInsetIcon}
@@ -347,7 +381,7 @@
             // delete directly if rule is empty, otherwise need confirmation
             if (rules.length > 0) {
               confirm({
-                title: m.delete_shortcut_title({ shortcut: formatShortcut(shortcut) }),
+                title: m.delete_shortcut_title({ shortcut: formatGroup(shortcut) }),
                 message: m.delete_confirm_message(),
                 onconfirm: clear
               });
@@ -436,7 +470,7 @@
   {/each}
 </div>
 
-<Recorder bind:this={recorder} onrecord={(shortcut) => register(shortcut, recordingSource)} />
+<Recorder bind:this={recorder} onrecord={(shortcut) => register(shortcut, recordingSource, recordingOcr)} />
 
 <Binder bind:this={ruleBinder} />
 

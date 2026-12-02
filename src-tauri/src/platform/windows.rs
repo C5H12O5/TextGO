@@ -86,6 +86,15 @@ pub fn get_focus_target() -> Option<FocusTarget> {
     }
 }
 
+/// Check whether a focus target is one of TextGO's own windows.
+pub fn is_own_focus_target(target: FocusTarget) -> bool {
+    let mut process_id = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(HWND(target as *mut _), Some(&mut process_id));
+    }
+    process_id == std::process::id()
+}
+
 pub(crate) struct PressedWindow(isize);
 
 impl PressedWindow {

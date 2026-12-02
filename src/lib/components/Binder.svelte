@@ -388,15 +388,19 @@
    * @param shortcut - shortcut string
    */
   export async function clear(shortcut: string) {
-    // unbind all rules
+    // unbind all rules; unbinding removes each rule from the list, so walk a copy
     const s = shortcuts.current[shortcut];
     if (s && s.rules) {
-      for (const rule of s.rules) {
+      for (const rule of [...s.rules]) {
         await unbind(rule);
       }
     }
     // delete shortcut
     delete shortcuts.current[shortcut];
+    // screenshot OCR keys stay registered without rules, so release them with the group
+    await manager.unregisterKeys(shortcut).catch((error) => {
+      console.error(`Failed to unregister shortcut: ${error}`);
+    });
     // delete last choice
     lastChoices.delete(shortcut);
   }

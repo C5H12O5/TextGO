@@ -1,6 +1,7 @@
 use crate::commands::{
-    get_shortcut_context, handle_manual_copy, read_selection, send_copy_keys, CopyEpoch, CopyGuard,
-    ShortcutHandlerGuard, AUTOMATIC_COPY_KEYS,
+    get_shortcut_context, handle_manual_copy, is_pin_open, is_point_in_pin, read_selection,
+    send_copy_keys, CopyEpoch, CopyGuard, ShortcutHandlerGuard, AUTOMATIC_COPY_KEYS,
+    CAPTURE_ACTIVE, TOOLBAR_DOCKED,
 };
 use crate::error::AppError;
 use crate::input::lock_enigo;
@@ -96,6 +97,8 @@ thread_local! {
     static IS_VALID_CURSOR: Cell<bool> = const { Cell::new(false) };
     static SHIFT_PRESSED: Cell<bool> = const { Cell::new(false) };
     static COPY_MODIFIER_PRESSED: Cell<bool> = const { Cell::new(false) };
+    // a press inside the pinned capture moves it or selects its recognized text
+    static PRESS_IN_PIN: Cell<bool> = const { Cell::new(false) };
 }
 
 // thresholds for drag and consecutive click detection
@@ -118,8 +121,11 @@ pub fn handle_mouse_event(event: Event) {
     {
         return;
     }
-    // check if shortcut handling is suspended or paused
-    if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0 || SHORTCUT_PAUSED.load(Ordering::Relaxed) {
+    // check if shortcut handling is suspended or paused, or a screen region is being selected
+    if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0
+        || SHORTCUT_PAUSED.load(Ordering::Relaxed)
+        || CAPTURE_ACTIVE.load(Ordering::Relaxed)
+    {
         if matches!(
             event.event_type,
             EventType::ButtonPress(Button::Left) | EventType::ButtonRelease(Button::Left)
@@ -148,11 +154,21 @@ pub fn handle_mouse_event(event: Event) {
 
     match event.event_type {
         EventType::ButtonPress(Button::Left) => {
+            // TextGO's own pin window must not trigger selection shortcuts
+            let in_pin = is_pin_open() && mouse_pos().is_ok_and(|(x, y)| is_point_in_pin(x, y));
+            PRESS_IN_PIN.set(in_pin);
+            if in_pin {
+                DRAG_PRESS_WINDOW.set(None);
+                cancel_pending_click(true);
+                return;
+            }
             let _ = handle_mouse_press();
         }
+        EventType::MouseMove { .. } if PRESS_IN_PIN.get() => (),
         EventType::MouseMove { x, y } => {
             let _ = handle_mouse_move(x, y);
         }
+        EventType::ButtonRelease(Button::Left) if PRESS_IN_PIN.replace(false) => (),
         EventType::ButtonRelease(Button::Left) => {
             if let Err(error) = handle_mouse_release() {
                 warn!("Could not process mouse release: {error}");
@@ -751,6 +767,11 @@ fn close_native_menu(key: Key, platform_code: u32) -> Result<bool, AppError> {
 
 /// Hide toolbar if click is outside its bounds.
 fn hide_toolbar(check_position: bool) -> Result<(), AppError> {
+    // a toolbar docked to a pinned capture closes with the pin
+    if TOOLBAR_DOCKED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     // get toolbar window
     let toolbar = APP_HANDLE
         .lock()?

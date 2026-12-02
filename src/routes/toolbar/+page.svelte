@@ -1,4 +1,6 @@
 <script lang="ts">
+  import AnnotationOptions from '$lib/components/AnnotationOptions.svelte';
+  import AnnotationTools from '$lib/components/AnnotationTools.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import {
     PROMPT_MARK,
@@ -18,8 +20,11 @@
     GENERAL_ACTIONS,
     PROCESS_ACTIONS
   } from '$lib/executor';
+  import { m } from '$lib/paraglide/messages';
   import { resolvePhosphorIcon } from '$lib/phosphor';
   import {
+    annotationColor,
+    annotationWidth,
     prompts,
     scripts,
     searchers,
@@ -33,21 +38,26 @@
     toolbarPosition,
     toolbarSize
   } from '$lib/stores.svelte';
-  import type { Rule, WindowPlacement } from '$lib/types';
+  import type { AnnotationTool, Rule, WindowPlacement } from '$lib/types';
   import { invoke } from '@tauri-apps/api/core';
   import { LogicalPosition, LogicalSize } from '@tauri-apps/api/dpi';
-  import { listen } from '@tauri-apps/api/event';
+  import { emitTo, listen } from '@tauri-apps/api/event';
   import { Image } from '@tauri-apps/api/image';
   import { IconMenuItem, Menu } from '@tauri-apps/api/menu';
   import { currentMonitor, getCurrentWindow } from '@tauri-apps/api/window';
   import { type } from '@tauri-apps/plugin-os';
   import { memoize } from 'es-toolkit/function';
   import type { IconComponentProps } from 'phosphor-svelte';
+  import ArrowLeftIcon from 'phosphor-svelte/lib/ArrowLeftIcon';
+  import ClipboardTextIcon from 'phosphor-svelte/lib/ClipboardTextIcon';
   import CodeIcon from 'phosphor-svelte/lib/CodeIcon';
+  import CopyIcon from 'phosphor-svelte/lib/CopyIcon';
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
   import LineVerticalIcon from 'phosphor-svelte/lib/LineVerticalIcon';
   import MagnifyingGlassIcon from 'phosphor-svelte/lib/MagnifyingGlassIcon';
   import RobotIcon from 'phosphor-svelte/lib/RobotIcon';
+  import ScanIcon from 'phosphor-svelte/lib/ScanIcon';
+  import WarningCircleIcon from 'phosphor-svelte/lib/WarningCircleIcon';
   import type { Component } from 'svelte';
   import { mount, onMount, tick, unmount, untrack } from 'svelte';
   import { fade, fly, scale, type TransitionConfig } from 'svelte/transition';
@@ -68,6 +78,9 @@
   // main container element
   let container: HTMLDivElement | null = $state(null);
 
+  // tool row of a docked toolbar, kept centered on the pinned screenshot
+  let dockedRow: HTMLDivElement | null = $state(null);
+
   // current text selection
   let selection: string = $state('');
 
@@ -77,6 +90,23 @@
 
   // whether the toolbar is rendering as an HTML menu
   let menuMode = $state(false);
+
+  // whether the toolbar is docked below a pinned screenshot OCR capture
+  let docked = $state(false);
+
+  // pinned screenshot this toolbar belongs to and its recognition state
+  type CaptureState = {
+    captureId: number;
+    status: 'idle' | 'recognizing' | 'done' | 'empty' | 'error';
+    error: string;
+  };
+  let capture: CaptureState | null = $state(null);
+
+  // selected annotation tool; null shows the recognized text on the pin
+  let tool: AnnotationTool | null = $state(null);
+
+  // number of annotations drawn on the pin, for the undo button
+  let annotationCount = $state(0);
 
   // toolbar auto-hide state
   let autoHideReady = $state(false);
@@ -109,7 +139,8 @@
     document.documentElement.style.fontSize = `${size === 'small' ? 14 : size === 'large' ? 18 : 16}px`;
     untrack(() => {
       if (initialized) {
-        void resizeToolbar(false, false);
+        // a docked toolbar stays aligned with the pinned screenshot
+        void resizeToolbar(false, docked);
       }
     });
     return () => document.documentElement.style.removeProperty('font-size');
@@ -204,7 +235,7 @@
   function startAutoHideTimer(value = toolbarAutoHideDelay.current) {
     clearAutoHideTimer();
 
-    if (!toolbarAutoHide.current || !autoHideReady || pointerInside || nativeMenuOpen) {
+    if (!toolbarAutoHide.current || !autoHideReady || pointerInside || nativeMenuOpen || docked) {
       return;
     }
 
@@ -214,7 +245,7 @@
 
     autoHideTimer = setTimeout(async () => {
       autoHideTimer = null;
-      if (!toolbarAutoHide.current || !autoHideReady || pointerInside || nativeMenuOpen) {
+      if (!toolbarAutoHide.current || !autoHideReady || pointerInside || nativeMenuOpen || docked) {
         return;
       }
 
@@ -236,7 +267,8 @@
     const hovering = pointerInside;
     const menuOpen = nativeMenuOpen;
 
-    if (!enabled || !ready || hovering || menuOpen) {
+    // a docked toolbar stays until its pinned capture is closed
+    if (!enabled || !ready || hovering || menuOpen || docked) {
       clearAutoHideTimer();
       return;
     }
@@ -312,33 +344,44 @@
    * @param data - toolbar setup data
    * @returns whether the toolbar window should be shown
    */
-  async function setup(data: { rules: Rule[]; selection: string; mouse?: boolean }): Promise<boolean> {
+  async function setup(data: {
+    rules: Rule[];
+    selection: string;
+    mouse?: boolean;
+    docked?: boolean;
+    capture?: { captureId: number; recognize: boolean };
+  }): Promise<boolean> {
     menuMode = false;
+    docked = data?.docked ?? false;
+    capture = null;
+    tool = null;
+    annotationCount = 0;
 
     if (!data || !data.rules || !Array.isArray(data.rules)) {
       return false;
     }
 
-    // map rules to actions
-    actions = data.rules.map(mapToAction).filter((a) => !!a);
-    if (actions.length === 0) {
-      return false;
+    // a pinned screenshot starts with annotation tools; matched actions follow its recognition
+    if (data.capture && docked) {
+      capture = {
+        captureId: data.capture.captureId,
+        status: data.capture.recognize ? 'recognizing' : 'idle',
+        error: ''
+      };
+      actions = [];
+      selection = '';
+      initialized = true;
+      await resizeToolbar(false, true);
+      // recognition may have progressed before this window finished loading
+      emitTo('main', 'capture-status-request', { captureId: capture.captureId }).catch((error) =>
+        console.error(`Failed to request OCR status: ${error}`)
+      );
+      return true;
     }
 
-    // update current selection
-    selection = data.selection || '';
-
-    // replace label with preview result
-    for (const action of actions) {
-      if (action.rule.preview) {
-        const result = await execute(action.rule, selection);
-        if (result) {
-          action.label = result;
-        } else {
-          // disable preview if execution failed
-          action.rule.preview = false;
-        }
-      }
+    await loadActions(data.rules, data.selection);
+    if (actions.length === 0) {
+      return false;
     }
 
     // show native menu directly if no visible actions
@@ -364,6 +407,212 @@
   }
 
   /**
+   * Map rules to toolbar actions and render their previews for the selected text.
+   *
+   * @param rules - matched rules
+   * @param text - selected or recognized text
+   */
+  async function loadActions(rules: Rule[], text: string) {
+    const loaded = rules.map(mapToAction).filter((a) => !!a);
+    const loadedText = text || '';
+
+    // replace label with preview result
+    for (const action of loaded) {
+      if (action.rule.preview) {
+        const result = await execute(action.rule, loadedText);
+        if (result) {
+          action.label = result;
+        } else {
+          // disable preview if execution failed
+          action.rule.preview = false;
+        }
+      }
+    }
+
+    // show the actions only once their labels are final, so a visible toolbar is resized once
+    actions = loaded;
+    selection = loadedText;
+  }
+
+  // keep the pin's stroke in sync with the options row
+  $effect(() => {
+    void [annotationColor.current, annotationWidth.current];
+    untrack(syncAnnotationTool);
+  });
+
+  /**
+   * Tell the pin which annotation tool, color and width to draw with.
+   */
+  function syncAnnotationTool() {
+    if (!capture) {
+      return;
+    }
+    emitTo('pin', 'pin-tool', {
+      captureId: capture.captureId,
+      tool,
+      color: annotationColor.current,
+      width: annotationWidth.current
+    }).catch((error) => console.error(`Failed to update annotation tool: ${error}`));
+  }
+
+  /**
+   * Toggle an annotation tool; the recognized text is hidden while drawing.
+   *
+   * @param value - tool to select, or null to show the recognized text again
+   */
+  async function selectTool(value: AnnotationTool | null) {
+    const previous = tool;
+    tool = value === tool ? null : value;
+    syncAnnotationTool();
+    // the options row appears with a selected tool
+    if ((previous === null) !== (tool === null)) {
+      await resizeToolbar(false, true);
+    }
+  }
+
+  /**
+   * Show the recognized text on the pin while the pointer is over the OCR results.
+   *
+   * @param visible - whether to show the text over the annotations
+   */
+  function previewRecognizedText(visible: boolean) {
+    if (!capture || tool === null) {
+      return;
+    }
+    emitTo('pin', 'pin-text-preview', { captureId: capture.captureId, visible }).catch((error) =>
+      console.error(`Failed to preview recognized text: ${error}`)
+    );
+  }
+
+  /**
+   * Remove the latest annotation from the pin.
+   */
+  function undoAnnotation() {
+    if (!capture) {
+      return;
+    }
+    emitTo('pin', 'pin-undo', { captureId: capture.captureId }).catch((error) =>
+      console.error(`Failed to undo annotation: ${error}`)
+    );
+  }
+
+  /**
+   * Have the pin copy its image with the annotations, or its recognized text, and close.
+   *
+   * @param kind - what to copy
+   */
+  function copyCapture(kind: 'image' | 'text') {
+    if (!capture || (kind === 'text' && capture.status !== 'done')) {
+      return;
+    }
+    emitTo('pin', 'pin-copy', { captureId: capture.captureId, kind }).catch((error) =>
+      console.error(`Failed to copy capture: ${error}`)
+    );
+  }
+
+  // pinned screenshot drag: pointer and pin position when the drag started
+  // pin position is in placement units; scale converts CSS pixels of pointer movement to them
+  let pinDrag: { pointerX: number; pointerY: number; x: number; y: number; scale: number } | null = null;
+  // pointer holding the handle; cleared on release, even before the drag starts
+  let pinDragPointer: number | null = null;
+  let pinDragTarget: { x: number; y: number } | null = null;
+  let pinMoving = false;
+
+  /**
+   * Start moving the pinned screenshot from the toolbar's drag handle.
+   *
+   * @param event - pointer down on the handle
+   */
+  async function startPinDrag(event: PointerEvent) {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    const pointerId = event.pointerId;
+    const pointerX = event.screenX;
+    const pointerY = event.screenY;
+    pinDragPointer = pointerId;
+    try {
+      const position = await invoke<{ x: number; y: number; scale: number }>('get_pin_position');
+      // a quick click may already have been released while the position was read
+      if (pinDragPointer === pointerId) {
+        pinDrag = { pointerX, pointerY, x: position.x, y: position.y, scale: position.scale };
+      }
+    } catch (error) {
+      console.error(`Failed to start moving pin: ${error}`);
+    }
+  }
+
+  /**
+   * Move the pinned screenshot with the pointer; the docked toolbar follows it.
+   *
+   * @param event - pointer move while the handle is held
+   */
+  function movePinDrag(event: PointerEvent) {
+    if (!pinDrag) {
+      return;
+    }
+    if (!(event.buttons & 1)) {
+      // the release happened outside this window
+      endPinDrag();
+      return;
+    }
+    // screen coordinates stay valid while this window moves under the pointer
+    pinDragTarget = {
+      x: pinDrag.x + (event.screenX - pinDrag.pointerX) * pinDrag.scale,
+      y: pinDrag.y + (event.screenY - pinDrag.pointerY) * pinDrag.scale
+    };
+    void flushPinDrag();
+  }
+
+  function endPinDrag() {
+    pinDrag = null;
+    pinDragPointer = null;
+  }
+
+  /**
+   * Send the latest drag position, one move request at a time.
+   */
+  async function flushPinDrag() {
+    if (pinMoving) {
+      return;
+    }
+    pinMoving = true;
+    try {
+      while (pinDragTarget) {
+        const target = pinDragTarget;
+        pinDragTarget = null;
+        await invoke('move_pin', target);
+      }
+    } catch (error) {
+      console.error(`Failed to move pin: ${error}`);
+    } finally {
+      pinMoving = false;
+    }
+  }
+
+  /**
+   * Handle the OCR button: show the recognized text, and recognize the capture if needed.
+   */
+  async function handleOcrButton() {
+    if (!capture) {
+      return;
+    }
+    await selectTool(null);
+    if (capture.status === 'idle' || capture.status === 'error') {
+      capture.status = 'recognizing';
+      capture.error = '';
+      await resizeToolbar(false, true);
+      try {
+        await emitTo('main', 'ocr-recognize', { captureId: capture.captureId });
+      } catch (error) {
+        console.error(`Failed to request recognition: ${error}`);
+      }
+    }
+  }
+
+  /**
    * Resize the toolbar window to fit current content.
    *
    * @param mouse - whether to position near mouse cursor
@@ -384,12 +633,18 @@
       } else if (osType !== 'macos') {
         toolbarZoomFactor = window.devicePixelRatio / (await currentWindow.scaleFactor());
       }
-      const width = Math.ceil((container.scrollWidth + 10) * toolbarZoomFactor);
-      const height = Math.ceil((container.scrollHeight + 10) * toolbarZoomFactor);
+      // the page padding, plus the border when it lies outside the measured container
+      const panels = capture !== null && !menuMode;
+      const frame = panels ? 8 : 10;
+      const width = Math.ceil((container.scrollWidth + frame) * toolbarZoomFactor);
+      const height = Math.ceil((container.scrollHeight + frame) * toolbarZoomFactor);
+      // a docked toolbar is centered by its tool row, so the options below it never move it
+      const anchorWidth =
+        panels && dockedRow ? Math.ceil((dockedRow.getBoundingClientRect().width + 8) * toolbarZoomFactor) : null;
       // keep separate IPC calls so native geometry updates can run between stages
       await currentWindow.setSize(new LogicalSize(width, height));
       if (reposition) {
-        await invoke('position_toolbar', { mouse });
+        await invoke('position_toolbar', { mouse, anchorWidth });
       } else if (menuMode) {
         await clampToolbarToSafeArea();
       }
@@ -471,6 +726,14 @@
         nativeMenuOpen = false;
       }
     }
+  }
+
+  /**
+   * Leave the HTML overflow menu and show the toolbar again.
+   */
+  async function closeMenuMode() {
+    menuMode = false;
+    await resizeToolbar(false, docked);
   }
 
   /**
@@ -649,6 +912,10 @@
       }
       // hide the toolbar window
       await currentWindow.hide();
+      if (docked) {
+        // close the pinned capture and give focus back to the source application before output
+        await invoke('close_pin', { restoreFocus: true });
+      }
 
       if (action.rule.preview) {
         if (action.rule.outputMode === 'replace') {
@@ -723,6 +990,38 @@
       clearAutoHideTimer();
       initialized = false;
       menuMode = false;
+      docked = false;
+      capture = null;
+      tool = null;
+      endPinDrag();
+    });
+
+    // recognition progress and matched rules for the pinned screenshot
+    const unlistenCaptureOcr = listen<{
+      captureId: number;
+      status: 'recognizing' | 'done' | 'empty' | 'error';
+      rules?: Rule[];
+      selection?: string;
+      error?: string;
+    }>('capture-ocr', async (event) => {
+      const { captureId, status, rules, selection: text, error } = event.payload;
+      if (!capture || capture.captureId !== captureId) {
+        return;
+      }
+      if (status === 'done') {
+        await loadActions(rules ?? [], text ?? '');
+        if (capture?.captureId !== captureId) {
+          return;
+        }
+      }
+      capture.status = status;
+      capture.error = error ?? '';
+      await resizeToolbar(false, true);
+    });
+    const unlistenAnnotations = listen<{ captureId: number; count: number }>('pin-annotations', (event) => {
+      if (capture?.captureId === event.payload.captureId) {
+        annotationCount = event.payload.count;
+      }
     });
 
     // listen to mouse enter/exit events
@@ -733,12 +1032,16 @@
     const unlistenMouseExited = listen('toolbar-exited', () => {
       pointerInside = false;
       hoverEnabled = false;
+      // DOM pointerleave is unreliable on the macOS panel
+      previewRecognizedText(false);
     });
 
     return () => {
       clearAutoHideTimer();
       unlistenWindowShow.then((fn) => fn());
       unlistenWindowHide.then((fn) => fn());
+      unlistenCaptureOcr.then((fn) => fn());
+      unlistenAnnotations.then((fn) => fn());
       unlistenMouseExited.then((fn) => fn());
       unlistenMouseEntered.then((fn) => fn());
     };
@@ -753,6 +1056,18 @@
   {#if initialized && menuMode && actions.length > 0}
     <div class="w-fit overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle} in:appear={{ y: -6 }}>
       <div class="w-52 bg-base-200/95 py-1 backdrop-blur-sm macos:px-1 windows:px-1" bind:this={container}>
+        {#if capture}
+          <!-- a docked toolbar never hides on its own, so the menu needs a way back to the tools -->
+          <button
+            class="flex h-8 w-full cursor-pointer items-center gap-2 px-2 text-left opacity-70 transition-colors macos:rounded-field windows:rounded-field"
+            class:hover:bg-btn-hover={hoverEnabled}
+            class:hover:opacity-100={hoverEnabled}
+            onclick={closeMenuMode}
+          >
+            <ArrowLeftIcon class="size-4.5 shrink-0" />
+            <span class="min-w-0 flex-1 truncate text-xs font-[450]">{m.back()}</span>
+          </button>
+        {/if}
         {#each actions as action (action.id)}
           <button
             class="flex h-8 w-full cursor-pointer items-center gap-2 px-2 text-left transition-colors macos:rounded-field windows:rounded-field"
@@ -774,6 +1089,76 @@
         {/each}
       </div>
     </div>
+  {:else if initialized && capture}
+    <!-- pinned screenshot: annotation tools, then OCR and the actions matched to its text;
+         the selected tool's options get their own panel below, so the tool row keeps its size -->
+    <div class="flex w-max flex-col items-start gap-1.5" bind:this={container} in:appear={{ y: -10 }}>
+      <div class="overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle} bind:this={dockedRow}>
+        <div class="flex h-8 w-max" style:background-color={toolbarBackgroundStyle}>
+          <!-- the handle moves the pinned screenshot, and the docked toolbar with it -->
+          <span
+            class="flex shrink-0 cursor-grab items-center opacity-20 transition-opacity active:cursor-grabbing"
+            class:hover:opacity-90={hoverEnabled}
+            style:background-image={actionBackgroundStyle}
+            role="presentation"
+            onpointerdown={startPinDrag}
+            onpointermove={movePinDrag}
+            onpointerup={endPinDrag}
+            onpointercancel={endPinDrag}
+          >
+            <LineVerticalIcon class="pointer-events-none size-4" />
+          </span>
+          <AnnotationTools
+            {tool}
+            canUndo={annotationCount > 0}
+            {hoverEnabled}
+            backgroundImage={actionBackgroundStyle}
+            onselect={selectTool}
+            onundo={undoAnnotation}
+          />
+          <button
+            class="flex shrink-0 cursor-pointer items-center px-1.75 transition-colors"
+            class:hover:bg-btn-hover={hoverEnabled}
+            class:hover:text-primary={hoverEnabled}
+            style:background-image={actionBackgroundStyle}
+            title={m.ocr_copy_image()}
+            onclick={() => copyCapture('image')}
+          >
+            <CopyIcon class="size-4.5" />
+          </button>
+          <span class="flex shrink-0 items-center px-0.5" style:background-image={actionBackgroundStyle}>
+            <span class="h-4 w-px bg-current opacity-15"></span>
+          </span>
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="flex"
+            onpointerenter={() => previewRecognizedText(true)}
+            onpointerleave={() => previewRecognizedText(false)}
+          >
+            {@render ocrButton(capture)}
+            {@render copyTextButton(capture)}
+            {#each visibleActions as action (action.id)}
+              {@render actionButton(action)}
+            {/each}
+            {#if overflowActions.length > 0}
+              {@render moreButton()}
+            {/if}
+          </div>
+        </div>
+      </div>
+      {#if tool}
+        <div class="overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle}>
+          <div class="w-max" style:background-color={toolbarBackgroundStyle}>
+            <AnnotationOptions
+              bind:color={annotationColor.current}
+              bind:width={annotationWidth.current}
+              {hoverEnabled}
+              backgroundImage={actionBackgroundStyle}
+            />
+          </div>
+        </div>
+      {/if}
+    </div>
   {:else if initialized && visibleActions.length > 0}
     <div class="w-fit overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle} in:appear={{ y: -10 }}>
       <div class="flex h-8 w-max min-w-max" style:background-color={toolbarBackgroundStyle} bind:this={container}>
@@ -786,41 +1171,103 @@
           <LineVerticalIcon class="pointer-events-none size-4" />
         </span>
         {#each visibleActions as action (action.id)}
-          {@const showIcon = action.rule.displayMode !== 'label'}
-          {@const showLabel = action.rule.displayMode !== 'icon'}
-          <button
-            class="flex shrink-0 cursor-pointer items-center gap-0.5 px-1.75 transition-colors"
-            class:hover:bg-btn-hover={hoverEnabled}
-            class:hover:text-primary={hoverEnabled}
-            style:background-image={actionBackgroundStyle}
-            onclick={() => executeAction(action)}
-            title={action.label}
-          >
-            {#if showIcon && action.icon}
-              <span class="flex size-4.5 shrink-0 items-center justify-center">
-                <Icon icon={action.icon} class="size-4.5" />
-              </span>
-            {/if}
-            {#if showLabel}
-              <span class="max-w-30 truncate text-xs font-[450]">{action.label}</span>
-            {/if}
-          </button>
+          {@render actionButton(action)}
         {/each}
         {#if overflowActions.length > 0}
-          <button
-            class="h-8 shrink-0 cursor-pointer opacity-30 transition"
-            class:hover:bg-btn-hover={hoverEnabled}
-            class:hover:opacity-100={hoverEnabled}
-            style:background-image={actionBackgroundStyle}
-            onclick={showMoreActions}
-          >
-            <DotsThreeVerticalIcon weight="bold" class="size-5" />
-          </button>
+          {@render moreButton()}
         {/if}
       </div>
     </div>
   {/if}
 </main>
+
+{#snippet actionButton(action: Action)}
+  {@const showIcon = action.rule.displayMode !== 'label'}
+  {@const showLabel = action.rule.displayMode !== 'icon'}
+  <button
+    class="flex shrink-0 cursor-pointer items-center gap-0.5 px-1.75 transition-colors"
+    class:hover:bg-btn-hover={hoverEnabled}
+    class:hover:text-primary={hoverEnabled}
+    style:background-image={actionBackgroundStyle}
+    onclick={() => executeAction(action)}
+    title={action.label}
+  >
+    {#if showIcon && action.icon}
+      <span class="flex size-4.5 shrink-0 items-center justify-center">
+        <Icon icon={action.icon} class="size-4.5" />
+      </span>
+    {/if}
+    {#if showLabel}
+      <span class="max-w-30 truncate text-xs font-[450]">{action.label}</span>
+    {/if}
+  </button>
+{/snippet}
+
+{#snippet moreButton()}
+  <button
+    class="h-8 shrink-0 cursor-pointer opacity-30 transition"
+    class:hover:bg-btn-hover={hoverEnabled}
+    class:hover:opacity-100={hoverEnabled}
+    style:background-image={actionBackgroundStyle}
+    onclick={showMoreActions}
+  >
+    <DotsThreeVerticalIcon weight="bold" class="size-5" />
+  </button>
+{/snippet}
+
+{#snippet copyTextButton(state: CaptureState)}
+  {@const enabled = state.status === 'done'}
+  <button
+    class="flex shrink-0 items-center px-1.75 transition-colors disabled:opacity-30"
+    class:cursor-pointer={enabled}
+    class:hover:bg-btn-hover={hoverEnabled && enabled}
+    class:hover:text-primary={hoverEnabled && enabled}
+    style:background-image={actionBackgroundStyle}
+    title={m.ocr_copy_text()}
+    disabled={!enabled}
+    onclick={() => copyCapture('text')}
+  >
+    <ClipboardTextIcon class="size-4.5" />
+  </button>
+{/snippet}
+
+{#snippet ocrButton(state: CaptureState)}
+  {@const selected = tool === null && state.status === 'done'}
+  <button
+    class="flex shrink-0 items-center gap-0.5 px-1.75 transition-colors"
+    class:cursor-pointer={state.status !== 'recognizing'}
+    class:text-primary={selected}
+    class:hover:bg-btn-hover={hoverEnabled && state.status !== 'recognizing'}
+    class:hover:text-primary={hoverEnabled && state.status !== 'recognizing'}
+    style:background-image={actionBackgroundStyle}
+    title={state.status === 'error'
+      ? state.error
+      : state.status === 'done'
+        ? m.ocr_show_text()
+        : state.status === 'empty'
+          ? m.ocr_no_text()
+          : m.ocr_recognize()}
+    disabled={state.status === 'recognizing'}
+    onclick={handleOcrButton}
+  >
+    <span class="flex size-4.5 shrink-0 items-center justify-center">
+      {#if state.status === 'recognizing'}
+        <span class="loading size-3.5 loading-spinner"></span>
+      {:else if state.status === 'error'}
+        <WarningCircleIcon class="size-4.5 text-error" />
+      {:else}
+        <ScanIcon class="size-4.5" weight={selected ? 'bold' : 'regular'} />
+      {/if}
+    </span>
+    {#if state.status === 'recognizing'}
+      <span class="max-w-30 truncate text-xs font-[450]">{m.ocr_recognizing()}</span>
+    {:else if state.status === 'error'}
+      <span class="max-w-30 truncate text-xs font-[450]">{m.ocr_failed()}</span>
+    {:else if state.status === 'empty'}
+      <span class="max-w-30 truncate text-xs font-[450] opacity-60">{m.ocr_no_text()}</span>
+    {/if}
+  </button>
+{/snippet}
 
 <style>
   :global {

@@ -26,6 +26,9 @@
   // current language
   let locale: Locale = $state(getLocale());
 
+  // screen recording permission for screenshot OCR, null until checked
+  let screenRecording: boolean | null = $state(null);
+
   /**
    * Toggle auto start status.
    *
@@ -46,7 +49,7 @@
     }
   }
 
-  // check auto start and accessibility status on mount
+  // check auto start and permission status on mount
   onMount(() => {
     let active = true;
     let accessibilityTimer: ReturnType<typeof setInterval> | null = null;
@@ -78,6 +81,18 @@
       }
     };
 
+    // macOS only reports a new grant after a restart, so there is no point polling
+    const syncScreenRecording = async () => {
+      try {
+        const granted = await invoke<boolean>('check_screen_recording');
+        if (active) {
+          screenRecording = granted;
+        }
+      } catch (error) {
+        console.error(`Failed to check screen recording status: ${error}`);
+      }
+    };
+
     isEnabled()
       .then((enabled) => {
         if (active) {
@@ -90,6 +105,7 @@
 
     if (osType === 'macos') {
       void syncAccessibility();
+      void syncScreenRecording();
     }
 
     const unlistenFocus =
@@ -97,6 +113,7 @@
         ? getCurrentWindow().onFocusChanged(({ payload: focused }) => {
             if (focused) {
               void syncAccessibility();
+              void syncScreenRecording();
             }
           })
         : null;
@@ -108,6 +125,25 @@
     };
   });
 </script>
+
+{#snippet permissionStatus(granted: boolean, request: () => Promise<unknown>)}
+  {#if granted}
+    <div class="badge bg-base-200 text-emphasis">
+      <CheckCircleIcon class="size-4" />
+      <span class="text-sm">{m.permission_granted()}</span>
+    </div>
+  {:else}
+    <Button
+      icon={WarningCircleIcon}
+      text={m.request_permission()}
+      square={false}
+      class="border-emphasis/30 bg-base-200 text-emphasis"
+      onclick={() => {
+        request().catch((error) => console.error(`Failed to open permission settings: ${error}`));
+      }}
+    />
+  {/if}
+{/snippet}
 
 <div class="flex flex-col gap-2">
   <Setting icon={MonitorIcon} title={m.appearance_settings()}>
@@ -165,19 +201,13 @@
     {#if osType === 'macos'}
       <fieldset class="flex items-center justify-between gap-1">
         <Label tip={m.accessibility_explain()} tipPlacement="duplex">{m.accessibility()}</Label>
-        {#if accessibility.current}
-          <div class="badge bg-base-200 text-emphasis">
-            <CheckCircleIcon class="size-4" />
-            <span class="text-sm">{m.permission_granted()}</span>
-          </div>
-        {:else}
-          <Button
-            icon={WarningCircleIcon}
-            text={m.request_permission()}
-            square={false}
-            class="border-emphasis/30 bg-base-200 text-emphasis"
-            onclick={() => invoke('open_accessibility')}
-          />
+        {@render permissionStatus(accessibility.current, () => invoke('open_accessibility'))}
+      </fieldset>
+      <div class="divider my-0 opacity-60"></div>
+      <fieldset class="flex items-center justify-between gap-1">
+        <Label tip={m.screen_recording_explain()} tipPlacement="duplex">{m.screen_recording()}</Label>
+        {#if screenRecording !== null}
+          {@render permissionStatus(screenRecording, () => invoke('open_screen_recording'))}
         {/if}
       </fieldset>
       <div class="divider my-0 opacity-60"></div>
