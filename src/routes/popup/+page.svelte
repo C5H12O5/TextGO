@@ -297,7 +297,7 @@
   );
 
   // shortcut trigger record
-  let entry: Entry | null = $state(null);
+  let entry = $state<Entry | null>(null);
   let result = $state('');
 
   // determine if in prompt mode
