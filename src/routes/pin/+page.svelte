@@ -5,9 +5,20 @@
   import { emitTo, listen } from '@tauri-apps/api/event';
   import XIcon from 'phosphor-svelte/lib/XIcon';
   import { onMount, tick } from 'svelte';
+  import { fade } from 'svelte/transition';
 
   // OCR result for a capture, sent by the main window
   type OcrPayload = { captureId: number; recognizing?: boolean; text?: string; lines?: OcrLine[]; error?: string };
+
+  // recognized text size relative to its line box, which includes some space around the glyphs;
+  // boxes that are too tall for their text are corrected by fitting the width
+  const FONT_HEIGHT_RATIO = 0.85;
+  // smallest font size for recognized text in CSS pixels
+  const MIN_FONT_SIZE = 6;
+  // widest horizontal stretch used to make recognized text span its line box
+  const MAX_TEXT_STRETCH = 1.15;
+  // lowest contrast ratio accepted between a sampled text color and its background
+  const MIN_TEXT_CONTRAST = 3;
 
   // capture currently shown and its image
   let captureId: number | null = $state(null);
@@ -61,22 +72,184 @@
   const scaleY = $derived(naturalHeight ? viewHeight / naturalHeight : 1);
 
   /**
-   * Shrink or stretch a line horizontally so its text spans the recognized box.
+   * Size a line's text to cover its recognized box.
+   *
+   * The font size follows the box height, then shrinks if the text would be wider than the box, so
+   * glyphs keep their shape instead of being squeezed. Only a slight stretch makes up the rest of the
+   * width, since engines pad their boxes differently and the original font is not known.
    *
    * @param node - line text element
-   * @param width - target width in CSS pixels
+   * @param box - box size in CSS pixels
    */
-  function fitWidth(node: HTMLElement, width: number) {
-    const update = (target: number) => {
+  function fitText(node: HTMLElement, box: { width: number; height: number }) {
+    const update = ({ width, height }: { width: number; height: number }) => {
       node.style.transform = '';
+      const size = Math.max(MIN_FONT_SIZE, height * FONT_HEIGHT_RATIO);
+      node.style.fontSize = `${size}px`;
+      // the layout width, which transforms of the rotated line box do not affect
       const natural = node.scrollWidth;
-      if (natural > 0 && target > 0) {
-        node.style.transform = `scaleX(${target / natural})`;
+      if (natural <= 0 || width <= 0) {
+        return;
+      }
+      if (natural > width) {
+        node.style.fontSize = `${Math.max(MIN_FONT_SIZE, (size * width) / natural)}px`;
+      }
+      const fitted = node.scrollWidth;
+      // squeeze only what the minimum font size cannot, and stretch a little at most
+      const scale = Math.min(width / fitted, MAX_TEXT_STRETCH);
+      if (fitted > 0 && Math.abs(scale - 1) > 0.01) {
+        node.style.transform = `scaleX(${scale})`;
       }
     };
-    update(width);
+    update(box);
     return { update };
   }
+
+  /**
+   * Pick the background and text colors of a recognized line from its pixels.
+   *
+   * The background is the median color along the box edges, which engines place around the text,
+   * and the text color is the average of the pixels that differ most from it. Text that would be
+   * hard to read falls back to black or white.
+   *
+   * @param data - RGBA pixels of the line's bounding rectangle
+   * @param width - rectangle width in pixels
+   * @param height - rectangle height in pixels
+   * @returns CSS colors, or null for an empty rectangle
+   */
+  function pickLineColors(
+    data: ArrayLike<number>,
+    width: number,
+    height: number
+  ): { background: string; foreground: string } | null {
+    if (width < 1 || height < 1 || data.length < width * height * 4) {
+      return null;
+    }
+    const channels: [number[], number[], number[]] = [[], [], []];
+    const addEdge = (x: number, y: number) => {
+      const offset = (y * width + x) * 4;
+      channels.forEach((values, channel) => values.push(data[offset + channel]));
+    };
+    for (let x = 0; x < width; x++) {
+      addEdge(x, 0);
+      if (height > 1) {
+        addEdge(x, height - 1);
+      }
+    }
+    for (let y = 1; y < height - 1; y++) {
+      addEdge(0, y);
+      if (width > 1) {
+        addEdge(width - 1, y);
+      }
+    }
+    const background = channels.map((values) => values.sort((a, b) => a - b)[values.length >> 1]);
+
+    // ink is what differs most from the background; anti-aliased edges in between are left out
+    let maxDistance = 0;
+    const distances = new Float32Array(width * height);
+    for (let i = 0; i < distances.length; i++) {
+      const offset = i * 4;
+      const distance =
+        Math.abs(data[offset] - background[0]) +
+        Math.abs(data[offset + 1] - background[1]) +
+        Math.abs(data[offset + 2] - background[2]);
+      distances[i] = distance;
+      maxDistance = Math.max(maxDistance, distance);
+    }
+    let foreground = [0, 0, 0];
+    if (maxDistance > 0) {
+      const sum = [0, 0, 0];
+      let count = 0;
+      for (let i = 0; i < distances.length; i++) {
+        if (distances[i] >= maxDistance * 0.6) {
+          const offset = i * 4;
+          sum[0] += data[offset];
+          sum[1] += data[offset + 1];
+          sum[2] += data[offset + 2];
+          count++;
+        }
+      }
+      foreground = sum.map((value) => Math.round(value / count));
+    }
+
+    // relative luminance and contrast ratio as defined by WCAG
+    const luminance = (color: number[]) => {
+      const [r, g, b] = color.map((value) => {
+        const c = value / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const backgroundLuminance = luminance(background);
+    const foregroundLuminance = luminance(foreground);
+    const contrast =
+      (Math.max(backgroundLuminance, foregroundLuminance) + 0.05) /
+      (Math.min(backgroundLuminance, foregroundLuminance) + 0.05);
+    if (contrast < MIN_TEXT_CONTRAST) {
+      // whichever of black and white stands out more
+      foreground = backgroundLuminance > 0.179 ? [0, 0, 0] : [255, 255, 255];
+    }
+    const css = (color: number[]) => `rgb(${color.join(' ')})`;
+    return { background: css(background), foreground: css(foreground) };
+  }
+
+  /**
+   * Sample the colors behind and of each recognized line in the shown capture.
+   *
+   * @param image - loaded capture image
+   * @param targets - recognized lines in image pixels
+   * @returns colors for each line, null where none could be read
+   */
+  function sampleLineColors(image: HTMLImageElement, targets: OcrLine[]) {
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    if (!context) {
+      return [];
+    }
+    context.drawImage(image, 0, 0);
+    const colors = targets.map((line) => {
+      // axis-aligned bounds of the rotated box
+      const radians = (line.angle * Math.PI) / 180;
+      const cos = Math.abs(Math.cos(radians));
+      const sin = Math.abs(Math.sin(radians));
+      const halfWidth = (line.width * cos + line.height * sin) / 2;
+      const halfHeight = (line.width * sin + line.height * cos) / 2;
+      const centerX = line.x + line.width / 2;
+      const centerY = line.y + line.height / 2;
+      const left = Math.max(0, Math.floor(centerX - halfWidth));
+      const top = Math.max(0, Math.floor(centerY - halfHeight));
+      const right = Math.min(canvas.width, Math.ceil(centerX + halfWidth));
+      const bottom = Math.min(canvas.height, Math.ceil(centerY + halfHeight));
+      if (right <= left || bottom <= top) {
+        return null;
+      }
+      const { data } = context.getImageData(left, top, right - left, bottom - top);
+      return pickLineColors(data, right - left, bottom - top);
+    });
+    // release the bitmap right away instead of waiting for garbage collection
+    canvas.width = 0;
+    canvas.height = 0;
+    return colors;
+  }
+
+  // colors of each recognized line, sampled once the capture and its lines are both shown
+  let lineColors: ({ background: string; foreground: string } | null)[] = $state.raw([]);
+  $effect(() => {
+    const image = imageElement;
+    const targets = lines;
+    if (status !== 'done' || !image || naturalWidth === 0 || targets.length === 0) {
+      lineColors = [];
+      return;
+    }
+    try {
+      lineColors = sampleLineColors(image, targets);
+    } catch (error) {
+      console.error(`Failed to sample recognized line colors: ${error}`);
+      lineColors = [];
+    }
+  });
 
   /**
    * Apply an OCR result if it belongs to the shown capture.
@@ -720,24 +893,27 @@
   </svg>
 
   {#if textVisible}
-    <div class="absolute inset-0" bind:this={textLayer}>
+    <!-- each line is redrawn in the colors sampled from the capture, so the text blends into it -->
+    <div class="absolute inset-0" bind:this={textLayer} transition:fade={{ duration: 120 }}>
       {#each lines as line, index (index)}
         {@const width = line.width * scaleX}
         {@const height = line.height * scaleY}
+        {@const colors = lineColors[index]}
         <div
           data-ocr-line
-          class="absolute flex cursor-text items-center overflow-visible rounded-[2px] bg-base-100/90 text-base-content select-text"
+          class={[
+            'absolute flex cursor-text items-center overflow-visible rounded-[2px] select-text',
+            !colors && 'bg-base-100/90 text-base-content'
+          ]}
+          style:background-color={colors?.background}
+          style:color={colors?.foreground}
           style:left="{line.x * scaleX}px"
           style:top="{line.y * scaleY}px"
           style:width="{width}px"
           style:height="{height}px"
           style:transform={line.angle ? `rotate(${line.angle}deg)` : undefined}
         >
-          <span
-            class="origin-left leading-none whitespace-pre"
-            style:font-size="{Math.max(6, height * 0.78)}px"
-            use:fitWidth={width}
-          >
+          <span class="origin-left leading-none whitespace-pre" use:fitText={{ width, height }}>
             {line.text}
           </span>
         </div>

@@ -699,3 +699,60 @@ test('a new OCR shortcut copies every rule except copy, cut and paste', async ()
     assert.ok(copied.every((rule) => rule.shortcut === target && rule.id !== rule.action));
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Pin page: recognized text is redrawn in the colors of the capture
+// ---------------------------------------------------------------------------------------------
+
+const pinSource = instanceScript('src/routes/pin/+page.svelte');
+const constantNamed = (source, name) =>
+  extract(source, `const ${name}`, (node, ast) =>
+    ts.isVariableStatement(node) && node.declarationList.declarations.some((d) => d.name.getText(ast) === name)
+      ? node.getText(ast)
+      : undefined
+  );
+const pickLineColors = runInContext(
+  transpile(
+    `${constantNamed(pinSource, 'MIN_TEXT_CONTRAST')}\n${functionNamed(pinSource, 'pickLineColors')}\npickLineColors`
+  ),
+  createContext({})
+);
+
+// RGBA pixels of a line: background everywhere, with an anti-aliased stroke of text in the middle row
+function linePixels(width, height, background, ink) {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) data.set([...background, 255], i * 4);
+  const row = Math.floor(height / 2);
+  for (let x = 2; x < width - 2; x++) {
+    // alternate full ink with a half-covered edge pixel
+    const coverage = x % 2 ? 1 : 0.5;
+    const color = background.map((b, c) => Math.round(b + (ink[c] - b) * coverage));
+    data.set([...color, 255], (row * width + x) * 4);
+  }
+  return data;
+}
+
+test('line colors come from the capture: edges for the background, the strongest ink for the text', () => {
+  assert.deepEqual(plain(pickLineColors(linePixels(12, 7, [255, 255, 255], [20, 20, 20]), 12, 7)), {
+    background: 'rgb(255 255 255)',
+    foreground: 'rgb(20 20 20)'
+  });
+  // light text on a dark editor background, ignoring the anti-aliased pixels
+  assert.deepEqual(plain(pickLineColors(linePixels(12, 7, [30, 31, 36], [220, 220, 210]), 12, 7)), {
+    background: 'rgb(30 31 36)',
+    foreground: 'rgb(220 220 210)'
+  });
+  // a stray pixel on the edge does not change the background
+  const noisy = linePixels(12, 7, [250, 250, 250], [0, 0, 200]);
+  noisy.set([0, 0, 0, 255], 0);
+  assert.equal(pickLineColors(noisy, 12, 7).background, 'rgb(250 250 250)');
+});
+
+test('text that would be hard to read on its sampled background falls back to black or white', () => {
+  // no ink at all: the text color would equal the background
+  assert.equal(pickLineColors(linePixels(8, 5, [255, 255, 255], [255, 255, 255]), 8, 5).foreground, 'rgb(0 0 0)');
+  assert.equal(pickLineColors(linePixels(8, 5, [10, 10, 10], [40, 40, 40]), 8, 5).foreground, 'rgb(255 255 255)');
+  // empty or truncated pixel data has no colors
+  assert.equal(pickLineColors(new Uint8ClampedArray(0), 0, 0), null);
+  assert.equal(pickLineColors(new Uint8ClampedArray(8), 4, 4), null);
+});
