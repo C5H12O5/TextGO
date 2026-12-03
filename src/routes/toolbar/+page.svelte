@@ -1273,12 +1273,15 @@
 
 {#snippet ocrButton(state: CaptureState)}
   {@const selected = tool === null && state.status === 'done'}
+  <!-- once recognized, the button only reacts while a tool hides the text it brings back -->
+  {@const interactive =
+    state.status === 'idle' || state.status === 'error' || (tool !== null && state.status !== 'recognizing')}
   <button
     class="flex shrink-0 items-center gap-0.5 px-1.75 transition-colors"
-    class:cursor-pointer={state.status !== 'recognizing'}
+    class:cursor-pointer={interactive}
     class:text-primary={selected}
-    class:hover:bg-btn-hover={hoverEnabled && state.status !== 'recognizing'}
-    class:hover:text-primary={hoverEnabled && state.status !== 'recognizing'}
+    class:hover:bg-btn-hover={hoverEnabled && interactive}
+    class:hover:text-primary={hoverEnabled && interactive}
     style:background-image={actionBackgroundStyle}
     title={state.status === 'error'
       ? state.error
