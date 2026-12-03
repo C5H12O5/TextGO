@@ -73,6 +73,9 @@ pub(crate) struct ScreenImage {
     pub data: PixelData,
     // image pixels per overlay CSS pixel
     pub scale: f64,
+    // ICC profile of the color space the pixels are in, e.g. a Mac display's wide-gamut
+    // profile; without one, viewers read the pixels as sRGB
+    pub icc_profile: Option<Vec<u8>>,
 }
 
 impl ScreenImage {
@@ -521,7 +524,7 @@ async fn pin_selection(
     } = session;
     let image = tauri::async_runtime::spawn_blocking(move || {
         let (width, height, rgba) = screen.crop_rgba(selection);
-        encode_png(width, height, &rgba)
+        encode_png(width, height, &rgba, screen.icc_profile.as_deref())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -590,11 +593,19 @@ pub fn get_captured_image(capture_id: u64) -> Result<tauri::ipc::Response, AppEr
     ))
 }
 
-/// Encode RGBA pixels as PNG.
-pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, AppError> {
+/// Encode RGBA pixels as PNG, tagged with the ICC profile of their color space if given.
+pub(crate) fn encode_png(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    icc_profile: Option<&[u8]>,
+) -> Result<Vec<u8>, AppError> {
     let mut output = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut output, width, height);
+        let mut info = png::Info::with_size(width, height);
+        // written as an iCCP chunk, which the webview uses to show the pixels in their true colors
+        info.icc_profile = icc_profile.map(Into::into);
+        let mut encoder = png::Encoder::with_info(&mut output, info).map_err(|e| e.to_string())?;
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
@@ -608,6 +619,8 @@ pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
 mod macos {
     use super::{PixelData, PixelLayout, ScreenImage};
     use crate::error::AppError;
+    use core_foundation::string::CFStringRef;
+    use core_graphics::color_space::kCGColorSpaceSRGB;
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -632,6 +645,7 @@ mod macos {
     }
 
     type CGImageRef = *mut c_void;
+    type CGColorSpaceRef = *mut c_void;
     type CFDataRef = *const c_void;
 
     // CGBitmapInfo masks and values
@@ -664,15 +678,17 @@ mod macos {
         fn CGImageGetDataProvider(image: CGImageRef) -> *mut c_void;
         fn CGDataProviderCopyData(provider: *mut c_void) -> CFDataRef;
         fn CGImageRelease(image: CGImageRef);
-        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
-        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGImageGetColorSpace(image: CGImageRef) -> CGColorSpaceRef;
+        fn CGColorSpaceCreateWithName(name: CFStringRef) -> CGColorSpaceRef;
+        fn CGColorSpaceCopyICCData(space: CGColorSpaceRef) -> CFDataRef;
+        fn CGColorSpaceRelease(space: CGColorSpaceRef);
         fn CGBitmapContextCreate(
             data: *mut c_void,
             width: usize,
             height: usize,
             bits_per_component: usize,
             bytes_per_row: usize,
-            space: *mut c_void,
+            space: CGColorSpaceRef,
             bitmap_info: u32,
         ) -> *mut c_void;
         fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: CGImageRef);
@@ -739,26 +755,41 @@ mod macos {
         (length > 0 && !CFDataGetBytePtr(data.data).is_null()).then_some(data)
     }
 
-    /// Redraw an image of any pixel format (e.g. 10-bit or HDR displays) as 8-bit BGRA.
-    unsafe fn draw_bgra(image: CGImageRef, width: usize, height: usize) -> Option<Vec<u8>> {
-        let stride = width * 4;
-        let mut pixels = vec![0u8; stride * height];
-        let color_space = CGColorSpaceCreateDeviceRGB();
-        if color_space.is_null() {
+    /// ICC profile of a color space, if it has one.
+    unsafe fn icc_profile(space: CGColorSpaceRef) -> Option<Vec<u8>> {
+        if space.is_null() {
             return None;
+        }
+        let data = CGColorSpaceCopyICCData(space);
+        if data.is_null() {
+            return None;
+        }
+        let length = CFDataGetLength(data).max(0) as usize;
+        let data = CfData { data, length };
+        (length > 0 && !CFDataGetBytePtr(data.data).is_null()).then(|| data.as_ref().to_vec())
+    }
+
+    /// Draw an image into 8-bit BGRA pixels in a color space, converting its colors if needed.
+    unsafe fn draw_into(
+        image: CGImageRef,
+        space: CGColorSpaceRef,
+        (width, height): (usize, usize),
+        pixels: &mut [u8],
+    ) -> bool {
+        if space.is_null() {
+            return false;
         }
         let context = CGBitmapContextCreate(
             pixels.as_mut_ptr().cast(),
             width,
             height,
             8,
-            stride,
-            color_space,
+            width * 4,
+            space,
             ALPHA_NONE_SKIP_FIRST | BYTE_ORDER_32_LITTLE,
         );
-        CGColorSpaceRelease(color_space);
         if context.is_null() {
-            return None;
+            return false;
         }
         let bounds = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
@@ -769,7 +800,33 @@ mod macos {
         };
         CGContextDrawImage(context, bounds, image);
         CGContextRelease(context);
-        Some(pixels)
+        true
+    }
+
+    /// Redraw an image of any pixel format (e.g. 10-bit or HDR displays) as 8-bit BGRA, with
+    /// the ICC profile of the color space it was drawn in.
+    ///
+    /// Colors stay in the image's own color space when it has a profile and fits 8 bits, and
+    /// are converted to sRGB otherwise (e.g. from an extended-range HDR color space).
+    unsafe fn draw_bgra(
+        image: CGImageRef,
+        width: usize,
+        height: usize,
+    ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut pixels = vec![0u8; width * 4 * height];
+        let own = CGImageGetColorSpace(image);
+        if let Some(profile) = icc_profile(own) {
+            if draw_into(image, own, (width, height), &mut pixels) {
+                return Some((pixels, Some(profile)));
+            }
+        }
+        let srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        let drawn = draw_into(image, srgb, (width, height), &mut pixels);
+        let profile = icc_profile(srgb);
+        if !srgb.is_null() {
+            CGColorSpaceRelease(srgb);
+        }
+        drawn.then_some((pixels, profile))
     }
 
     /// Grab the whole display containing a point in global coordinates.
@@ -793,14 +850,22 @@ mod macos {
             let layout = pixel_layout(CGImageGetBitmapInfo(image));
             let usable =
                 |data: &CfData| width > 0 && stride >= width * 4 && data.length >= stride * height;
-            let grabbed: Option<(PixelData, usize, PixelLayout)> = match copy_pixels(image) {
-                Some(data) if usable(&data) => Some((Box::new(data), stride, layout)),
-                _ => draw_bgra(image, width, height).map(|pixels| -> (PixelData, _, _) {
-                    (Box::new(pixels), width * 4, PixelLayout::BGRA)
+            // the pixels are in the display's own color space, a wide gamut like Display P3 on
+            // most recent Macs; its profile travels with them so the pin shows the same colors
+            let profile = icc_profile(CGImageGetColorSpace(image));
+            type Grabbed = (PixelData, usize, PixelLayout, Option<Vec<u8>>);
+            let grabbed: Option<Grabbed> = match copy_pixels(image) {
+                // pixels without a profile are redrawn in sRGB, as untagged images are read
+                Some(data) if usable(&data) && profile.is_some() => {
+                    Some((Box::new(data), stride, layout, profile))
+                }
+                _ => draw_bgra(image, width, height).map(|(pixels, profile)| -> Grabbed {
+                    (Box::new(pixels), width * 4, PixelLayout::BGRA, profile)
                 }),
             };
             CGImageRelease(image);
-            let (data, stride, layout) = grabbed.ok_or("Unsupported screen pixel format")?;
+            let (data, stride, layout, icc_profile) =
+                grabbed.ok_or("Unsupported screen pixel format")?;
             if width == 0 || height == 0 {
                 return Err("Captured screen is empty".into());
             }
@@ -817,7 +882,91 @@ mod macos {
                 } else {
                     1.0
                 },
+                icc_profile,
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use core_graphics::color_space::{kCGColorSpaceDisplayP3, kCGColorSpaceExtendedLinearSRGB};
+
+        const ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+        const FLOAT_COMPONENTS: u32 = 1 << 8;
+        const BYTE_ORDER_16_LITTLE: u32 = 1 << 12;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGBitmapContextCreateImage(context: *mut c_void) -> CGImageRef;
+        }
+
+        /// Redraw a single 16-bit-per-channel pixel (integer or half float) in a named color space.
+        unsafe fn redraw_deep_pixel(
+            name: CFStringRef,
+            float: bool,
+            mut rgba: [u16; 4],
+        ) -> ((Vec<u8>, Option<Vec<u8>>), Option<Vec<u8>>) {
+            let space = CGColorSpaceCreateWithName(name);
+            let format = ALPHA_PREMULTIPLIED_LAST
+                | BYTE_ORDER_16_LITTLE
+                | if float { FLOAT_COMPONENTS } else { 0 };
+            let context =
+                CGBitmapContextCreate(rgba.as_mut_ptr().cast(), 1, 1, 16, 8, space, format);
+            assert!(!context.is_null(), "unsupported test pixel format");
+            let image = CGBitmapContextCreateImage(context);
+            CGContextRelease(context);
+            let redrawn = draw_bgra(image, 1, 1).expect("image was not redrawn");
+            CGImageRelease(image);
+            let profile = icc_profile(space);
+            CGColorSpaceRelease(space);
+            (redrawn, profile)
+        }
+
+        fn assert_close(actual: &[u8], expected: &[u8]) {
+            let close = actual
+                .iter()
+                .zip(expected)
+                .all(|(a, e)| a.abs_diff(*e) <= 2);
+            assert!(close, "{actual:?} is not close to {expected:?}");
+        }
+
+        #[test]
+        fn deep_display_p3_pixels_keep_their_colors_and_profile() {
+            // 16-bit Display P3 (192, 64, 128), as 10-bit and deeper displays may be captured
+            let ((pixels, profile), p3) = unsafe {
+                redraw_deep_pixel(
+                    kCGColorSpaceDisplayP3,
+                    false,
+                    [192 * 257, 64 * 257, 128 * 257, u16::MAX],
+                )
+            };
+            assert!(p3.is_some());
+            assert_eq!(profile, p3);
+            // BGRA, not converted to another color space
+            assert_close(&pixels[..3], &[128, 64, 192]);
+        }
+
+        #[test]
+        fn extended_range_pixels_are_converted_to_srgb() {
+            // half-float linear gray 0.5 in an HDR color space that 8 bits cannot hold
+            let ((pixels, profile), _) = unsafe {
+                redraw_deep_pixel(
+                    kCGColorSpaceExtendedLinearSRGB,
+                    true,
+                    [0x3800, 0x3800, 0x3800, 0x3C00],
+                )
+            };
+            let srgb = unsafe {
+                let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                let profile = icc_profile(space);
+                CGColorSpaceRelease(space);
+                profile
+            };
+            assert!(srgb.is_some());
+            assert_eq!(profile, srgb);
+            // linear 0.5 is 188 in the sRGB transfer curve
+            assert_close(&pixels[..3], &[188, 188, 188]);
         }
     }
 }
@@ -913,6 +1062,8 @@ mod windows {
             data: Box::new(pixels),
             // overlay CSS pixels are physical pixels divided by the monitor scale
             scale: scale_factor,
+            // GDI returns the desktop as sRGB, which is how untagged images are shown
+            icc_profile: None,
         })
     }
 }
@@ -977,6 +1128,7 @@ mod tests {
             layout: PixelLayout::BGRA,
             data: Box::new(data),
             scale,
+            icc_profile: None,
         }
     }
 
@@ -998,6 +1150,28 @@ mod tests {
         let (width, height, rgba) = test_screen(1.0).crop_rgba((10.0, 10.0, 5.0, 5.0));
         assert_eq!((width, height), (1, 1));
         assert_eq!(rgba, [103, 1, 3, 255]);
+    }
+
+    #[test]
+    fn png_carries_the_color_profile_and_still_decodes_for_ocr() {
+        let rgba = [255, 0, 0, 255, 0, 128, 255, 255];
+        let profile = b"display color profile".repeat(40);
+        let icc_profile = |png: &[u8]| {
+            let reader = png::Decoder::new(std::io::Cursor::new(png))
+                .read_info()
+                .unwrap();
+            reader.info().icc_profile.as_deref().map(<[u8]>::to_vec)
+        };
+
+        let tagged = encode_png(2, 1, &rgba, Some(&profile)).unwrap();
+        assert_eq!(icc_profile(&tagged), Some(profile));
+        // the built-in OCR engine decodes the capture with the image crate
+        let decoded = image::load_from_memory(&tagged).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.into_raw(), rgba);
+
+        let untagged = encode_png(2, 1, &rgba, None).unwrap();
+        assert_eq!(icc_profile(&untagged), None);
     }
 
     #[cfg(target_os = "macos")]
