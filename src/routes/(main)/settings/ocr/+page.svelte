@@ -18,7 +18,7 @@
       <Select
         options={[
           { value: 'system', label: osType === 'macos' ? m.ocr_engine_vision() : m.ocr_engine_windows() },
-          { value: 'paddle_builtin', label: m.ocr_engine_paddle_builtin() }
+          { value: 'paddle_builtin', label: m.ocr_engine_paddle() }
         ]}
         bind:value={ocrEngine.current}
         class="w-56 select-sm"

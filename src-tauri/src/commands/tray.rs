@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(labels.tray_main_window, "打开 TextGO");
         assert_eq!(labels.tray_shortcuts, "管理快捷键");
         assert_eq!(labels.tray_history, "查看历史");
-        assert_eq!(labels.tray_settings, "设置...");
+        assert_eq!(labels.tray_settings, "设置…");
         assert_eq!(labels.tray_quit, "退出");
     }
 }
