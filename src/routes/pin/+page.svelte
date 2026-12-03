@@ -750,9 +750,12 @@
     class="absolute top-1 right-1 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100"
     class:hidden={viewWidth < 64 || viewHeight < 28}
   >
+    <!-- the web view lets Tab reach buttons, so WebKit would give the only tabbable element keyboard
+         focus, with its focus ring, whenever the pin becomes key; Escape closes the pin instead -->
     <button
       class="flex size-6 cursor-pointer items-center justify-center rounded-sm bg-black/60 text-white hover:bg-black/80"
       title={m.ocr_close_pin()}
+      tabindex="-1"
       onclick={close}
     >
       <XIcon class="size-4" />
