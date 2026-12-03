@@ -901,12 +901,11 @@ mod macos {
             fn CGBitmapContextCreateImage(context: *mut c_void) -> CGImageRef;
         }
 
+        // BGRA pixels and profile from `draw_bgra`, and the profile of the pixel's own color space
+        type Redrawn = ((Vec<u8>, Option<Vec<u8>>), Option<Vec<u8>>);
+
         /// Redraw a single 16-bit-per-channel pixel (integer or half float) in a named color space.
-        unsafe fn redraw_deep_pixel(
-            name: CFStringRef,
-            float: bool,
-            mut rgba: [u16; 4],
-        ) -> ((Vec<u8>, Option<Vec<u8>>), Option<Vec<u8>>) {
+        unsafe fn redraw_deep_pixel(name: CFStringRef, float: bool, mut rgba: [u16; 4]) -> Redrawn {
             let space = CGColorSpaceCreateWithName(name);
             let format = ALPHA_PREMULTIPLIED_LAST
                 | BYTE_ORDER_16_LITTLE
