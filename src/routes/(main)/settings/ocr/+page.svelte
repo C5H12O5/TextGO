@@ -21,7 +21,7 @@
           { value: 'paddle_builtin', label: m.ocr_engine_paddle() }
         ]}
         bind:value={ocrEngine.current}
-        class="w-56 select-sm"
+        class="w-36 select-sm"
       />
     </fieldset>
     <div class="divider my-0 opacity-60"></div>
