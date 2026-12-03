@@ -1,5 +1,13 @@
 <script lang="ts" module>
-  import { MODEL_MARK, PROMPT_MARK, PREDICATE_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_MARK } from '$lib/constants';
+  import {
+    MODEL_MARK,
+    OCR_EXCLUDED_ACTIONS,
+    PROMPT_MARK,
+    PREDICATE_MARK,
+    REGEXP_MARK,
+    SCRIPT_MARK,
+    SEARCHER_MARK
+  } from '$lib/constants';
   import { CONVERT_ACTIONS, DEFAULT_ACTIONS, GENERAL_ACTIONS, PROCESS_ACTIONS } from '$lib/executor';
   import { GENERAL_CASES, NATURAL_CASES, PROGRAMMING_CASES, TEXT_CASES } from '$lib/matcher';
   import type { ActOption, DisplayMode, Option, OutputMode, Rule } from '$lib/types';
@@ -242,19 +250,23 @@
       return { unusedCases: cases, unusedActions: actions };
     }
 
+    // screenshot OCR shortcuts do not offer the actions that need a selection or only copy the text
+    const offered = (action: string) => !ocr || !OCR_EXCLUDED_ACTIONS.has(action);
+    const offeredActions = actions.filter((a) => offered(a.value as string));
+
     // helper function to get used actions
     const getUsedActions = (value: string) => {
-      return new Set(rules.filter((r) => r.case === value).map((r) => r.action));
+      return new Set(rules.filter((r) => r.case === value && offered(r.action)).map((r) => r.action));
     };
 
     // helper function to get unused actions
     const getUnusedActions = (value: string) => {
       const usedActions = getUsedActions(value);
-      return removeEmptyCategories(actions.filter((a) => !usedActions.has(a.value as string)));
+      return removeEmptyCategories(offeredActions.filter((a) => !usedActions.has(a.value as string)));
     };
 
     // calculate total available actions
-    const totalAvailableActions = actions.filter((a) => !a.disabled).length;
+    const totalAvailableActions = offeredActions.filter((a) => !a.disabled).length;
 
     // get unused cases
     const unusedCases = removeEmptyCategories(

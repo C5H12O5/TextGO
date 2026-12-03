@@ -4,7 +4,7 @@ import type { OcrResult, Rule } from '$lib/types';
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { LONG_PRESS_SHORTCUT } from './constants';
+import { LONG_PRESS_SHORTCUT, OCR_EXCLUDED_ACTIONS } from './constants';
 import { isMouseShortcut } from './helpers';
 
 /**
@@ -263,7 +263,9 @@ export class Manager {
       }
 
       const s = shortcuts.current[capture.shortcut];
-      const rulesList = s && !s.disabled ? (s.rules ?? []) : [];
+      // rules saved before these actions were left out of OCR shortcuts, or imported with a configuration, are skipped
+      const rulesList =
+        s && !s.disabled ? (s.rules ?? []).filter((rule) => !OCR_EXCLUDED_ACTIONS.has(rule.action)) : [];
       const { matchAll } = await import('$lib/matcher');
       const rules = rulesList.length > 0 ? await matchAll(text, rulesList, capture.appId) : [];
       if (isCurrent()) {

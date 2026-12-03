@@ -9,7 +9,13 @@
   import Recorder from '$lib/components/Recorder.svelte';
   import Shortcut from '$lib/components/Shortcut.svelte';
   import Toggle from '$lib/components/Toggle.svelte';
-  import { DBCLICK_SHORTCUT, DRAG_SHORTCUT, SHIFT_CLICK_SHORTCUT, TRIPLE_CLICK_SHORTCUT } from '$lib/constants';
+  import {
+    DBCLICK_SHORTCUT,
+    DRAG_SHORTCUT,
+    OCR_EXCLUDED_ACTIONS,
+    SHIFT_CLICK_SHORTCUT,
+    TRIPLE_CLICK_SHORTCUT
+  } from '$lib/constants';
   import { formatShortcut, isMouseShortcut } from '$lib/helpers';
   import { KeyboardMouse, NoData } from '$lib/icons';
   import { m } from '$lib/paraglide/messages';
@@ -110,11 +116,14 @@
       return;
     }
 
-    const rules = (shortcuts.current[source]?.rules ?? []).map((rule) => ({
-      ...rule,
-      id: crypto.randomUUID(),
-      shortcut
-    }));
+    // a screenshot OCR shortcut leaves out the actions it does not offer
+    const rules = (shortcuts.current[source]?.rules ?? [])
+      .filter((rule) => !ocr || !OCR_EXCLUDED_ACTIONS.has(rule.action))
+      .map((rule) => ({
+        ...rule,
+        id: crypto.randomUUID(),
+        shortcut
+      }));
 
     // register new shortcut; OCR results are shown in the toolbar by default
     shortcuts.current[shortcut] = {

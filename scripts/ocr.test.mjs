@@ -278,6 +278,45 @@ test('P2-1: a late failure or empty result for a replaced capture keeps the curr
   }
 });
 
+const actionRule = (shortcut, action) => ({ id: action, shortcut, case: '', action });
+const SELECTION_ACTIONS = ['copy', 'cut', 'paste'];
+
+test('OCR captures skip saved copy, cut and paste rules; keyboard selections keep them', async () => {
+  const f = managerFixture();
+  const actions = [...SELECTION_ACTIONS, 'snake_case'];
+  f.stores.shortcuts.current[OCR_SHORTCUT] = {
+    mode: 'toolbar',
+    rules: actions.map((action) => actionRule(OCR_SHORTCUT, action)),
+    ocr: true
+  };
+  f.stores.shortcuts.current[KEYBOARD_SHORTCUT] = {
+    mode: 'toolbar',
+    rules: actions.map((action) => actionRule(KEYBOARD_SHORTCUT, action))
+  };
+  f.stores.ocrAutoRecognize.current = true;
+  await flush();
+
+  const capture = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+  await flush();
+  f.recognition(1).resolve({ text: 'recognized', lines: [] });
+  await capture;
+  const done = f.emits.filter(
+    ([target, event, payload]) => target === 'toolbar' && event === 'capture-ocr' && payload.rules
+  );
+  assert.deepEqual(
+    done.map(([, , payload]) => payload.rules.map((rule) => rule.action)),
+    [['snake_case']]
+  );
+
+  await f.emit('shortcut', { shortcut: KEYBOARD_SHORTCUT, selection: 'selected', appId: 'com.example' });
+  await f.runTimers();
+  const toolbar = f.calls.findLast(({ command }) => command === 'show_toolbar');
+  assert.deepEqual(
+    JSON.parse(toolbar.args.payload).rules.map((rule) => rule.action),
+    actions
+  );
+});
+
 // ---------------------------------------------------------------------------------------------
 // Toolbar: the real setup, preview loading, action execution and listeners of the toolbar page
 // ---------------------------------------------------------------------------------------------
@@ -616,4 +655,47 @@ test('P2-10: unrelated changes, the same language, the main window and unmounted
   closed.unmount();
   await closed.changeLanguage('zh-CN');
   assert.equal(closed.state.reloads, 0);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Shortcuts page: the real register function that copies rules into a new shortcut
+// ---------------------------------------------------------------------------------------------
+
+const registerCode = transpile(functionNamed(instanceScript('src/routes/(main)/shortcuts/+page.svelte'), 'register'));
+
+function shortcutsPageFixture() {
+  const constants = {};
+  const context = createContext({ crypto: { randomUUID } });
+  runInContext(`(function(exports) { ${constantsCode}\n})`, context)(constants);
+  Object.assign(context, constants, {
+    dropdownOpen: null,
+    shortcuts: { current: {} },
+    alert: ({ message }) => assert.fail(`Unexpected alert: ${message}`),
+    m: { shortcut_already_registered: () => 'already registered' },
+    manager: { register: async () => {}, registerKeys: async () => {} },
+    isMouseShortcut: () => false,
+    tick: async () => {},
+    document: { querySelector: () => null }
+  });
+  return { shortcuts: context.shortcuts, register: runInContext(`${registerCode}\nregister`, context) };
+}
+
+test('a new OCR shortcut copies every rule except copy, cut and paste', async () => {
+  const actions = [...SELECTION_ACTIONS, 'snake_case'];
+  for (const ocr of [true, false]) {
+    const f = shortcutsPageFixture();
+    const target = 'Meta+Shift+KeyY';
+    f.shortcuts.current[KEYBOARD_SHORTCUT] = {
+      mode: 'quiet',
+      rules: actions.map((action) => actionRule(KEYBOARD_SHORTCUT, action))
+    };
+    await f.register(target, KEYBOARD_SHORTCUT, ocr);
+    const copied = f.shortcuts.current[target].rules;
+    assert.deepEqual(
+      copied.map((rule) => rule.action),
+      ocr ? ['snake_case'] : actions,
+      `OCR: ${ocr}`
+    );
+    assert.ok(copied.every((rule) => rule.shortcut === target && rule.id !== rule.action));
+  }
 });
