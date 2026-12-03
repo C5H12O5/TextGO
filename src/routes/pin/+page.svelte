@@ -630,7 +630,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="group fixed inset-0 overflow-hidden outline-1 -outline-offset-1 outline-primary/70 select-none"
+  class="group fixed inset-0 overflow-hidden outline-1 -outline-offset-1 outline-capture/70 select-none"
   class:cursor-move={!tool}
   class:cursor-crosshair={!!tool}
   bind:clientWidth={viewWidth}
@@ -777,8 +777,8 @@
     background: linear-gradient(
       to bottom,
       transparent,
-      color-mix(in oklab, var(--color-primary) 35%, transparent) 85%,
-      var(--color-primary)
+      color-mix(in oklab, var(--color-capture) 35%, transparent) 85%,
+      var(--color-capture)
     );
     animation: scan 1.4s ease-in-out infinite;
   }

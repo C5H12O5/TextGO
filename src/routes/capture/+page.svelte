@@ -158,7 +158,7 @@
   {#if rect}
     <!-- the selected area stays clear while everything else is dimmed -->
     <div
-      class="pointer-events-none absolute outline-2 outline-primary"
+      class="pointer-events-none absolute outline-2 outline-capture"
       style:left="{rect.x}px"
       style:top="{rect.y}px"
       style:width="{rect.width}px"
