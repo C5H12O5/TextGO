@@ -1,12 +1,7 @@
 <script lang="ts">
+  import { CaptureIcon } from '$lib/icons';
   import { m } from '$lib/paraglide/messages';
   import type { AnnotationTool } from '$lib/types';
-  import type { IconComponentProps } from 'phosphor-svelte';
-  import ArrowCounterClockwiseIcon from 'phosphor-svelte/lib/ArrowCounterClockwiseIcon';
-  import ArrowUpRightIcon from 'phosphor-svelte/lib/ArrowUpRightIcon';
-  import PencilSimpleIcon from 'phosphor-svelte/lib/PencilSimpleIcon';
-  import SquareIcon from 'phosphor-svelte/lib/SquareIcon';
-  import type { Component } from 'svelte';
 
   let {
     tool,
@@ -25,10 +20,10 @@
     onundo: () => void;
   } = $props();
 
-  const tools: { value: AnnotationTool; icon: Component<IconComponentProps>; label: () => string }[] = [
-    { value: 'rectangle', icon: SquareIcon, label: m.annotate_rectangle },
-    { value: 'arrow', icon: ArrowUpRightIcon, label: m.annotate_arrow },
-    { value: 'brush', icon: PencilSimpleIcon, label: m.annotate_brush }
+  const tools: { value: AnnotationTool; label: () => string }[] = [
+    { value: 'rectangle', label: m.annotate_rectangle },
+    { value: 'arrow', label: m.annotate_arrow },
+    { value: 'brush', label: m.annotate_brush }
   ];
 </script>
 
@@ -43,7 +38,7 @@
     aria-pressed={tool === item.value}
     onclick={() => onselect(item.value)}
   >
-    <item.icon class="size-4.5" weight={tool === item.value ? 'bold' : 'regular'} />
+    <CaptureIcon name={item.value} class="size-4.5" />
   </button>
 {/each}
 <button
@@ -56,5 +51,5 @@
   disabled={!canUndo}
   onclick={onundo}
 >
-  <ArrowCounterClockwiseIcon class="size-4.5" />
+  <CaptureIcon name="undo" class="size-4.5" />
 </button>

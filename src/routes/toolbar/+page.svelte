@@ -20,6 +20,7 @@
     GENERAL_ACTIONS,
     PROCESS_ACTIONS
   } from '$lib/executor';
+  import { CaptureIcon } from '$lib/icons';
   import { m } from '$lib/paraglide/messages';
   import { resolvePhosphorIcon } from '$lib/phosphor';
   import {
@@ -49,15 +50,11 @@
   import { memoize } from 'es-toolkit/function';
   import type { IconComponentProps } from 'phosphor-svelte';
   import ArrowLeftIcon from 'phosphor-svelte/lib/ArrowLeftIcon';
-  import ClipboardTextIcon from 'phosphor-svelte/lib/ClipboardTextIcon';
   import CodeIcon from 'phosphor-svelte/lib/CodeIcon';
-  import CopyIcon from 'phosphor-svelte/lib/CopyIcon';
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
   import LineVerticalIcon from 'phosphor-svelte/lib/LineVerticalIcon';
   import MagnifyingGlassIcon from 'phosphor-svelte/lib/MagnifyingGlassIcon';
   import RobotIcon from 'phosphor-svelte/lib/RobotIcon';
-  import ScanIcon from 'phosphor-svelte/lib/ScanIcon';
-  import WarningCircleIcon from 'phosphor-svelte/lib/WarningCircleIcon';
   import type { Component } from 'svelte';
   import { mount, onMount, tick, unmount, untrack } from 'svelte';
   import { fade, fly, scale, type TransitionConfig } from 'svelte/transition';
@@ -1149,7 +1146,7 @@
             onpointerup={endPinDrag}
             onpointercancel={endPinDrag}
           >
-            <LineVerticalIcon class="pointer-events-none size-4" />
+            <CaptureIcon name="grip" class="pointer-events-none size-4" />
           </span>
           <AnnotationTools
             {tool}
@@ -1167,7 +1164,7 @@
             title={m.ocr_copy_image()}
             onclick={() => copyCapture('image')}
           >
-            <CopyIcon class="size-4.5" />
+            <CaptureIcon name="copy-image" class="size-4.5" />
           </button>
           <span class="flex shrink-0 items-center px-0.5" style:background-image={actionBackgroundStyle}>
             <span class="h-4 w-px bg-current opacity-15"></span>
@@ -1270,7 +1267,7 @@
     disabled={!enabled}
     onclick={() => copyCapture('text')}
   >
-    <ClipboardTextIcon class="size-4.5" />
+    <CaptureIcon name="copy-text" class="size-4.5" />
   </button>
 {/snippet}
 
@@ -1297,9 +1294,9 @@
       {#if state.status === 'recognizing'}
         <span class="loading size-3.5 loading-spinner"></span>
       {:else if state.status === 'error'}
-        <WarningCircleIcon class="size-4.5 text-error" />
+        <CaptureIcon name="warning" class="size-4.5 text-error" />
       {:else}
-        <ScanIcon class="size-4.5" weight={selected ? 'bold' : 'regular'} />
+        <CaptureIcon name="recognize" class="size-4.5" />
       {/if}
     </span>
     {#if state.status === 'recognizing'}
