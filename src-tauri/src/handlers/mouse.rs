@@ -1,6 +1,7 @@
 use crate::commands::{
-    get_shortcut_context, handle_manual_copy, read_selection, send_copy_keys, CopyEpoch, CopyGuard,
-    ShortcutHandlerGuard, AUTOMATIC_COPY_KEYS,
+    get_shortcut_context, handle_manual_copy, is_pin_open, is_point_in_pin, read_selection,
+    send_copy_keys, CopyEpoch, CopyGuard, ShortcutHandlerGuard, AUTOMATIC_COPY_KEYS,
+    CAPTURE_ACTIVE, TOOLBAR_DOCKED,
 };
 use crate::error::AppError;
 use crate::input::lock_enigo;
@@ -96,6 +97,8 @@ thread_local! {
     static IS_VALID_CURSOR: Cell<bool> = const { Cell::new(false) };
     static SHIFT_PRESSED: Cell<bool> = const { Cell::new(false) };
     static COPY_MODIFIER_PRESSED: Cell<bool> = const { Cell::new(false) };
+    // a press inside the pinned capture moves it or selects its recognized text
+    static PRESS_IN_PIN: Cell<bool> = const { Cell::new(false) };
 }
 
 // thresholds for drag and consecutive click detection
@@ -118,8 +121,11 @@ pub fn handle_mouse_event(event: Event) {
     {
         return;
     }
-    // check if shortcut handling is suspended or paused
-    if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0 || SHORTCUT_PAUSED.load(Ordering::Relaxed) {
+    // check if shortcut handling is suspended or paused, or a screen region is being selected
+    if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0
+        || SHORTCUT_PAUSED.load(Ordering::Relaxed)
+        || CAPTURE_ACTIVE.load(Ordering::Relaxed)
+    {
         if matches!(
             event.event_type,
             EventType::ButtonPress(Button::Left) | EventType::ButtonRelease(Button::Left)
@@ -131,6 +137,13 @@ pub fn handle_mouse_event(event: Event) {
         }
         if is_triple_click_tracked() {
             cancel_pending_click(true);
+        }
+        // keep the physical Shift state, e.g. when an OCR shortcut's letter key is released
+        // first and Shift only over the selector; a stale Shift turns later clicks into Shift+Click
+        match event.event_type {
+            EventType::KeyPress(Key::ShiftLeft | Key::ShiftRight) => SHIFT_PRESSED.set(true),
+            EventType::KeyRelease(Key::ShiftLeft | Key::ShiftRight) => SHIFT_PRESSED.set(false),
+            _ => (),
         }
         return;
     }
@@ -148,11 +161,21 @@ pub fn handle_mouse_event(event: Event) {
 
     match event.event_type {
         EventType::ButtonPress(Button::Left) => {
+            // TextGO's own pin window must not trigger selection shortcuts
+            let in_pin = is_pin_open() && mouse_pos().is_ok_and(|(x, y)| is_point_in_pin(x, y));
+            PRESS_IN_PIN.set(in_pin);
+            if in_pin {
+                DRAG_PRESS_WINDOW.set(None);
+                cancel_pending_click(true);
+                return;
+            }
             let _ = handle_mouse_press();
         }
+        EventType::MouseMove { .. } if PRESS_IN_PIN.get() => (),
         EventType::MouseMove { x, y } => {
             let _ = handle_mouse_move(x, y);
         }
+        EventType::ButtonRelease(Button::Left) if PRESS_IN_PIN.replace(false) => (),
         EventType::ButtonRelease(Button::Left) => {
             if let Err(error) = handle_mouse_release() {
                 warn!("Could not process mouse release: {error}");
@@ -751,6 +774,11 @@ fn close_native_menu(key: Key, platform_code: u32) -> Result<bool, AppError> {
 
 /// Hide toolbar if click is outside its bounds.
 fn hide_toolbar(check_position: bool) -> Result<(), AppError> {
+    // a toolbar docked to a pinned capture closes with the pin
+    if TOOLBAR_DOCKED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
     // get toolbar window
     let toolbar = APP_HANDLE
         .lock()?
@@ -1202,6 +1230,33 @@ mod tests {
                 assert!(!is_manual_copy_key(Key::KeyV, windows, automatic));
             }
         }
+    }
+
+    #[test]
+    fn shift_released_during_a_screen_selection_is_not_kept() {
+        let _test = lock_shared_state();
+        let key_event = |event_type| Event {
+            time: SystemTime::now(),
+            unicode: None,
+            event_type,
+            platform_code: 0,
+            position_code: 0,
+            usb_hid: 0,
+            extra_data: 0,
+        };
+        // Shift was down when the OCR shortcut fired, then released over the selector
+        SHIFT_PRESSED.set(true);
+        CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
+        handle_mouse_event(key_event(EventType::KeyRelease(Key::ShiftLeft)));
+        let released = !SHIFT_PRESSED.get();
+        handle_mouse_event(key_event(EventType::KeyPress(Key::ShiftRight)));
+        let pressed = SHIFT_PRESSED.get();
+        handle_mouse_event(key_event(EventType::KeyRelease(Key::ShiftRight)));
+        CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+        assert!(released);
+        assert!(pressed);
+        assert!(!SHIFT_PRESSED.get());
+        assert_eq!(take_selection_gesture(), None);
     }
 
     #[test]

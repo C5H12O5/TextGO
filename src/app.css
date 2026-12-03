@@ -68,6 +68,8 @@
   --color-shortcut: color-mix(in oklab, var(--color-primary) 80%, var(--color-neutral) 20%);
   --color-base-150: color-mix(in oklab, var(--color-base-100) 50%, var(--color-base-200) 50%);
   --color-btn-hover: color-mix(in oklab, var(--color-base-200), #000 5%);
+  /* screenshot selection and scan line; fixed so they read the same over any captured content */
+  --color-capture: #0a84ff;
 
   --app-h: calc(100vh - 3.125rem);
 }

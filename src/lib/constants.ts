@@ -68,6 +68,12 @@ export const PROMPT_MARK = 'prompt-';
 export const SEARCHER_MARK = 'searcher-';
 
 /**
+ * Default actions left out of screenshot OCR shortcuts. Recognized text is not selected in any application, so cut
+ * and paste would act on whatever the focused application has selected, and the OCR toolbar already copies the text.
+ */
+export const OCR_EXCLUDED_ACTIONS: ReadonlySet<string> = new Set(['copy', 'cut', 'paste']);
+
+/**
  * Toolbar visible action count.
  */
 export const TOOLBAR_ACTION_COUNT = {

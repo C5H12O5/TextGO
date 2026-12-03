@@ -219,6 +219,40 @@ export type Shortcut = {
   disabled?: boolean;
   /** Whether the rules are collapsed in the UI. */
   collapsed?: boolean;
+  /** Whether the keyboard shortcut starts a screenshot OCR selection. */
+  ocr?: boolean;
+};
+
+/**
+ * Screenshot OCR engine.
+ */
+export type OcrEngine = 'system' | 'paddle_builtin';
+
+/**
+ * Recognized text line in captured image pixels.
+ *
+ * The box is unrotated; `angle` rotates it clockwise in degrees around its center.
+ */
+export type OcrLine = {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  angle: number;
+};
+
+/**
+ * Screenshot annotation tool.
+ */
+export type AnnotationTool = 'rectangle' | 'arrow' | 'brush';
+
+/**
+ * Screenshot OCR result.
+ */
+export type OcrResult = {
+  text: string;
+  lines: OcrLine[];
 };
 
 /**

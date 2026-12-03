@@ -16,6 +16,7 @@ import type {
   CustomLLMProvider,
   Entry,
   Model,
+  OcrEngine,
   Predicate,
   Prompt,
   Regexp,
@@ -214,11 +215,14 @@ export const shortcuts = persisted<Record<string, Shortcut>>(
       // register all shortcut groups when main window initializes
       if (getCurrentWindow().label === 'main') {
         const { manager } = await import('$lib/shortcut');
-        // rules are already loaded; one rule is enough to register its shortcut group
-        for (const shortcut of Object.values(shortcuts)) {
-          const rule = shortcut.rules[0];
+        // rules are already loaded; one rule is enough to register its shortcut group,
+        // and screenshot OCR groups are registered even without rules
+        for (const [shortcut, group] of Object.entries(shortcuts)) {
+          const rule = group.rules[0];
           if (rule) {
             await manager.register(rule);
+          } else if (group.ocr) {
+            await manager.registerKeys(shortcut);
           }
         }
       }
@@ -396,6 +400,16 @@ export const ollamaHost = persisted<string>('ollamaHost', '');
 
 // LM Studio service address
 export const lmstudioHost = persisted<string>('lmstudioHost', '');
+
+// screenshot OCR engine
+export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system');
+
+// recognize screenshots as soon as they are taken instead of waiting for the OCR button
+export const ocrAutoRecognize = persisted<boolean>('ocrAutoRecognize', true);
+
+// screenshot annotation color and stroke width in CSS pixels
+export const annotationColor = persisted<string>('annotationColor', '#ef4444');
+export const annotationWidth = persisted<number>('annotationWidth', 4);
 
 // API keys for Cloud LLM providers
 export const openrouterApiKey = persisted<string>('openrouterApiKey', '', { encrypt, decrypt });

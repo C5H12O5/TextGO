@@ -1,9 +1,12 @@
+mod capture;
 mod clipboard;
 mod executor;
 mod identifier;
 mod keyboard;
 mod language;
+mod ocr;
 mod permission;
+mod pin;
 mod selection;
 mod shortcut;
 mod tray;
@@ -12,12 +15,15 @@ mod updater;
 mod window;
 
 // re-export all command functions
+pub use capture::*;
 pub use clipboard::*;
 pub use executor::*;
 pub use identifier::*;
 pub use keyboard::*;
 pub use language::*;
+pub use ocr::*;
 pub use permission::*;
+pub use pin::*;
 pub use selection::*;
 pub use shortcut::*;
 pub use tray::*;

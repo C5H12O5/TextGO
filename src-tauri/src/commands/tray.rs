@@ -47,6 +47,27 @@ fn load_tray_labels(locale: &str) -> Result<TrayLabels, AppError> {
     Ok(serde_json::from_str(messages)?)
 }
 
+/// Look up an interface message in the saved application locale, for native dialogs.
+pub(crate) fn localized_message(app: &AppHandle, key: &str) -> Option<String> {
+    let saved_locale = app
+        .store(SETTINGS_STORE)
+        .ok()
+        .and_then(|store| store.get("locale"))
+        .and_then(|value| value.as_str().map(str::to_owned));
+    let system_locale = tauri_plugin_os::locale();
+    let locale = resolve_locale(saved_locale.as_deref(), system_locale.as_deref());
+    let messages = if locale == ZH_CN_LOCALE {
+        ZH_CN_MESSAGES
+    } else {
+        EN_MESSAGES
+    };
+    serde_json::from_str::<serde_json::Value>(messages)
+        .ok()?
+        .get(key)?
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Initialize the tray with the saved application locale.
 pub fn initialize_tray(app: &AppHandle) -> Result<(), AppError> {
     let store = app.store(SETTINGS_STORE)?;
@@ -209,7 +230,7 @@ mod tests {
         assert_eq!(labels.tray_main_window, "打开 TextGO");
         assert_eq!(labels.tray_shortcuts, "管理快捷键");
         assert_eq!(labels.tray_history, "查看历史");
-        assert_eq!(labels.tray_settings, "设置...");
+        assert_eq!(labels.tray_settings, "设置…");
         assert_eq!(labels.tray_quit, "退出");
     }
 }

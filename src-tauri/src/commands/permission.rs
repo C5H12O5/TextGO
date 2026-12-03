@@ -15,6 +15,26 @@ unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    unsafe fn CGPreflightScreenCaptureAccess() -> bool;
+    unsafe fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+/// Open a page of the Privacy & Security settings.
+#[cfg(target_os = "macos")]
+fn open_privacy_settings(anchor: &str) -> Result<(), AppError> {
+    std::process::Command::new("open")
+        .arg(format!(
+            "x-apple.systempreferences:com.apple.preference.security?{}",
+            anchor
+        ))
+        .spawn()
+        .map_err(|e| format!("Failed to open privacy settings: {}", e))?;
+    Ok(())
+}
+
 /// Request accessibility permission using the native macOS system prompt.
 #[cfg(target_os = "macos")]
 pub fn request_accessibility_prompt() -> bool {
@@ -46,15 +66,61 @@ pub fn check_accessibility() -> bool {
 pub fn open_accessibility() -> Result<(), AppError> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-            .spawn()
-            .map_err(|e| format!("Failed to open accessibility settings: {}", e))?;
-        Ok(())
+        open_privacy_settings("Privacy_Accessibility")
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         Err("Accessibility settings are only available on macOS".into())
+    }
+}
+
+/// Check whether TextGO may capture other applications' windows.
+///
+/// macOS keeps the answer for the life of the process, so access granted in System Settings
+/// only takes effect after TextGO restarts.
+#[cfg(target_os = "macos")]
+pub fn has_screen_recording_access() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Show the system screen recording prompt, which also lists TextGO in System Settings.
+///
+/// macOS shows the prompt only once; later calls return without asking.
+#[cfg(target_os = "macos")]
+pub fn request_screen_recording_access() {
+    unsafe {
+        CGRequestScreenCaptureAccess();
+    }
+}
+
+/// Check if the application may capture the screen for screenshot OCR.
+#[tauri::command]
+pub fn check_screen_recording() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        has_screen_recording_access()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // screen capture needs no permission on other platforms
+        true
+    }
+}
+
+/// Ask for screen recording permission and open its settings page.
+#[tauri::command]
+pub fn open_screen_recording() -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    {
+        // make sure TextGO is listed on the page, where the user turns access on
+        request_screen_recording_access();
+        open_privacy_settings("Privacy_ScreenCapture")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Screen recording settings are only available on macOS".into())
     }
 }

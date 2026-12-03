@@ -1,5 +1,13 @@
 <script lang="ts" module>
-  import { MODEL_MARK, PROMPT_MARK, PREDICATE_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_MARK } from '$lib/constants';
+  import {
+    MODEL_MARK,
+    OCR_EXCLUDED_ACTIONS,
+    PROMPT_MARK,
+    PREDICATE_MARK,
+    REGEXP_MARK,
+    SCRIPT_MARK,
+    SEARCHER_MARK
+  } from '$lib/constants';
   import { CONVERT_ACTIONS, DEFAULT_ACTIONS, GENERAL_ACTIONS, PROCESS_ACTIONS } from '$lib/executor';
   import { GENERAL_CASES, NATURAL_CASES, PROGRAMMING_CASES, TEXT_CASES } from '$lib/matcher';
   import type { ActOption, DisplayMode, Option, OutputMode, Rule } from '$lib/types';
@@ -85,6 +93,9 @@
   // existing rules for the shortcut
   let rules: Rule[] = $derived(shortcuts.current[shortcut]?.rules || []);
 
+  // recognized screenshot text is not selected anywhere, so its results can only be shown in a popup
+  let ocr: boolean = $derived(!!shortcuts.current[shortcut]?.ocr);
+
   // rule identifier for update
   let ruleId: string = $state('');
 
@@ -103,7 +114,7 @@
       actionId = rule.action;
       displayMode = rule.displayMode || 'both';
       preview = rule.preview || false;
-      outputMode = rule.outputMode;
+      outputMode = ocr && rule.outputMode === 'replace' ? 'popup' : rule.outputMode;
       history = rule.history || false;
       clipboard = rule.clipboard || false;
     } else {
@@ -115,6 +126,10 @@
       } else {
         caseId = '';
         actionId = 'copy';
+      }
+      // the same action keeps the options chosen for the previous shortcut
+      if (ocr && outputMode === 'replace') {
+        outputMode = 'popup';
       }
     }
     modal.show();
@@ -142,7 +157,7 @@
       untrack(() => {
         displayMode = 'both';
         preview = false;
-        outputMode = selectedAction.noResult ? undefined : selectedAction.promptMode ? 'popup' : 'replace';
+        outputMode = selectedAction.noResult ? undefined : selectedAction.promptMode || ocr ? 'popup' : 'replace';
         history = !selectedAction.builtIn;
         clipboard = false;
       });
@@ -235,19 +250,23 @@
       return { unusedCases: cases, unusedActions: actions };
     }
 
+    // screenshot OCR shortcuts do not offer the actions that need a selection or only copy the text
+    const offered = (action: string) => !ocr || !OCR_EXCLUDED_ACTIONS.has(action);
+    const offeredActions = actions.filter((a) => offered(a.value as string));
+
     // helper function to get used actions
     const getUsedActions = (value: string) => {
-      return new Set(rules.filter((r) => r.case === value).map((r) => r.action));
+      return new Set(rules.filter((r) => r.case === value && offered(r.action)).map((r) => r.action));
     };
 
     // helper function to get unused actions
     const getUnusedActions = (value: string) => {
       const usedActions = getUsedActions(value);
-      return removeEmptyCategories(actions.filter((a) => !usedActions.has(a.value as string)));
+      return removeEmptyCategories(offeredActions.filter((a) => !usedActions.has(a.value as string)));
     };
 
     // calculate total available actions
-    const totalAvailableActions = actions.filter((a) => !a.disabled).length;
+    const totalAvailableActions = offeredActions.filter((a) => !a.disabled).length;
 
     // get unused cases
     const unusedCases = removeEmptyCategories(
@@ -388,15 +407,19 @@
    * @param shortcut - shortcut string
    */
   export async function clear(shortcut: string) {
-    // unbind all rules
+    // unbind all rules; unbinding removes each rule from the list, so walk a copy
     const s = shortcuts.current[shortcut];
     if (s && s.rules) {
-      for (const rule of s.rules) {
+      for (const rule of [...s.rules]) {
         await unbind(rule);
       }
     }
     // delete shortcut
     delete shortcuts.current[shortcut];
+    // screenshot OCR keys stay registered without rules, so release them with the group
+    await manager.unregisterKeys(shortcut).catch((error) => {
+      console.error(`Failed to unregister shortcut: ${error}`);
+    });
     // delete last choice
     lastChoices.delete(shortcut);
   }
@@ -506,7 +529,7 @@
               label={m.replace_selection()}
               labelClass="text-sm"
               radioClass="radio-sm"
-              disabled={selectedAction?.noResult || selectedAction?.promptMode}
+              disabled={ocr || selectedAction?.noResult || selectedAction?.promptMode}
               onclick={(event) => {
                 if (outputMode === 'replace') {
                   event.preventDefault();
@@ -524,7 +547,7 @@
               radioClass="radio-sm"
               disabled={selectedAction?.noResult}
               onclick={(event) => {
-                if (!actionId.startsWith(PROMPT_MARK) && outputMode === 'popup') {
+                if (!ocr && !actionId.startsWith(PROMPT_MARK) && outputMode === 'popup') {
                   event.preventDefault();
                   outputMode = undefined;
                 }

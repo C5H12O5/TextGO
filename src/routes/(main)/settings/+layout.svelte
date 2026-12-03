@@ -28,6 +28,7 @@
   import MouseLeftClickIcon from 'phosphor-svelte/lib/MouseLeftClickIcon';
   import PaletteIcon from 'phosphor-svelte/lib/PaletteIcon';
   import RobotIcon from 'phosphor-svelte/lib/RobotIcon';
+  import ScanIcon from 'phosphor-svelte/lib/ScanIcon';
   import ScrollIcon from 'phosphor-svelte/lib/ScrollIcon';
   import SphereIcon from 'phosphor-svelte/lib/SphereIcon';
   import UploadIcon from 'phosphor-svelte/lib/UploadIcon';
@@ -480,6 +481,7 @@
       <div class="divider my-0 opacity-50"></div>
       {@render menu(PaletteIcon, m.display_settings(), resolve('/(main)/settings/display'))}
       {@render menu(MouseLeftClickIcon, m.mouse_settings(), resolve('/(main)/settings/mouse'))}
+      {@render menu(ScanIcon, m.screenshot_ocr(), resolve('/(main)/settings/ocr'))}
       {@render menu(GearIcon, m.general_settings(), resolve('/(main)/settings/general'))}
     </ul>
     <Updater />

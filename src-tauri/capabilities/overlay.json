@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Screenshot OCR region selection and pinned screenshot windows: theme, settings sync and logging only",
+  "platforms": ["macOS", "windows"],
+  "windows": ["capture", "pin"],
+  "permissions": ["core:default", "core:window:allow-set-theme", "os:default", "log:default", "store:default"]
+}

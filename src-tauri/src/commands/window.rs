@@ -1,3 +1,4 @@
+use super::pin::{is_pin_open, pin_frame, pin_source_focus, PIN_WINDOW, TOOLBAR_DOCKED};
 use crate::error::AppError;
 use crate::input::lock_enigo;
 use crate::platform;
@@ -8,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, WebviewWindow};
+use std::time::{Duration, Instant};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, Position, WebviewWindow,
+};
 
 // structure to hold window placement information
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -40,6 +43,12 @@ const TOOLBAR_POSITION_OFFSET_MAX: i32 = 200;
 // bottom safe area offset to avoid taskbar/dock
 const SAFE_AREA_BOTTOM: i32 = 80;
 
+// transparent padding around the visible toolbar, matching the toolbar page layout
+const TOOLBAR_INSET: f64 = 5.0;
+
+// gap between a pinned capture and the toolbar docked to it
+const DOCKED_TOOLBAR_GAP: f64 = 6.0;
+
 // maximum wait time for window initialization
 const INITIALIZATION_TIMEOUT_MS: u64 = 5000;
 
@@ -62,6 +71,9 @@ const FOCUS_RESTORE_INTERVAL_MS: u64 = 10;
 static POPUP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TOOLBAR_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TOOLBAR_POSITION: Mutex<ToolbarPosition> = Mutex::new(ToolbarPosition::BottomRight);
+// logical width of the part of a docked toolbar centered on its capture (the tool row,
+// with its padding); the rows below it may be wider and only extend to the right
+static DOCKED_TOOLBAR_ANCHOR: Mutex<Option<f64>> = Mutex::new(None);
 static TOOLBAR_POSITION_OFFSET: Mutex<(i32, i32)> = Mutex::new((0, 0));
 static POPUP_SOURCE_FOCUS: LazyLock<Mutex<Option<platform::FocusTarget>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -128,6 +140,18 @@ where
     Ok(())
 }
 
+/// Activate a focus target and wait until it can receive keyboard input.
+pub(crate) async fn restore_focus(target: platform::FocusTarget) -> Result<(), AppError> {
+    restore_focus_with(
+        target,
+        platform::activate_focus_target,
+        platform::is_focus_target_active,
+        platform::is_focus_target_ready,
+        tokio::time::sleep,
+    )
+    .await
+}
+
 /// Show main window.
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) {
@@ -149,10 +173,13 @@ pub fn toggle_main_window(app: AppHandle) {
 /// Navigate to a specific page in the main window.
 #[tauri::command]
 pub fn navigate_to(app: AppHandle, url: String) {
-    if let Some(window) = show_window(&app, "main") {
-        // emit page navigation event
-        let _ = window.emit("goto", url);
+    if let Some(window) = app.get_webview_window("main") {
+        // a stalled load restarts at the destination; a loaded page navigates itself
+        if !reload_unfinished_main_page(&window, Some(&url)) {
+            let _ = window.emit("goto", url);
+        }
     }
+    show_window(&app, "main");
 }
 
 /// Mark popup window as initialized.
@@ -293,10 +320,22 @@ pub fn show_popup_sameplace(
 }
 
 /// Position toolbar window near the mouse or selection.
+///
+/// A docked toolbar is centered on its capture by `anchor_width`, the logical width of its
+/// first part, or by its whole width when that is not given.
 #[tauri::command]
-pub fn position_toolbar(app: AppHandle, mouse: Option<bool>) -> Result<(), AppError> {
+pub fn position_toolbar(
+    app: AppHandle,
+    mouse: Option<bool>,
+    anchor_width: Option<f64>,
+) -> Result<(), AppError> {
     if let Some(window) = app.get_webview_window("toolbar") {
-        position_window_near_cursor(&window, mouse.unwrap_or(false))?;
+        if TOOLBAR_DOCKED.load(Ordering::Relaxed) {
+            *DOCKED_TOOLBAR_ANCHOR.lock()? = anchor_width;
+            position_docked_toolbar(&app, &window)?;
+        } else {
+            position_window_near_cursor(&window, mouse.unwrap_or(false))?;
+        }
     } else {
         return Err("Toolbar window not found".into());
     }
@@ -305,13 +344,40 @@ pub fn position_toolbar(app: AppHandle, mouse: Option<bool>) -> Result<(), AppEr
 }
 
 /// Show toolbar window and position it near the cursor.
+///
+/// With `docked`, attach it below the pinned screenshot OCR capture instead.
 #[tauri::command]
-pub fn show_toolbar(app: AppHandle, payload: String, mouse: Option<bool>) -> Result<(), AppError> {
-    *POPUP_SOURCE_FOCUS.lock()? = platform::get_focus_target();
+pub fn show_toolbar(
+    app: AppHandle,
+    payload: String,
+    mouse: Option<bool>,
+    docked: Option<bool>,
+) -> Result<(), AppError> {
+    let docked = docked.unwrap_or(false);
+    if docked && !is_pin_open() {
+        // the pinned capture was closed before its toolbar could be shown
+        return Ok(());
+    }
+    if TOOLBAR_DOCKED.swap(docked, Ordering::Relaxed) && !docked {
+        // another selection took over the toolbar; the pin can no longer change tools
+        let _ = app.emit_to(PIN_WINDOW, "pin-toolbar-detached", ());
+    }
+    // the pin window may own focus, so use the application saved when the capture started
+    *POPUP_SOURCE_FOCUS.lock()? = if docked {
+        pin_source_focus()
+    } else {
+        platform::get_focus_target()
+    };
 
     if let Some(window) = app.get_webview_window("toolbar") {
         // position before setup so native-menu actions also inherit the current placement
-        position_window_near_cursor(&window, mouse.unwrap_or(false))?;
+        if docked {
+            // the new toolbar reports its tool row once it is laid out
+            *DOCKED_TOOLBAR_ANCHOR.lock()? = None;
+            position_docked_toolbar(&app, &window)?;
+        } else {
+            position_window_near_cursor(&window, mouse.unwrap_or(false))?;
+        }
 
         // show window without focusing
         if !TOOLBAR_INITIALIZED.load(Ordering::Relaxed) {
@@ -372,14 +438,7 @@ pub async fn focus_popup_source() -> Result<(), AppError> {
         .take()
         .ok_or("Popup source focus target not found")?;
 
-    restore_focus_with(
-        target,
-        platform::activate_focus_target,
-        platform::is_focus_target_active,
-        platform::is_focus_target_ready,
-        tokio::time::sleep,
-    )
-    .await
+    restore_focus(target).await
 }
 
 /// Wait for window initialization and emit event.
@@ -437,6 +496,142 @@ fn toolbar_position_offset(
     (x + additional_offset.0, y + offset_y)
 }
 
+/// Place a toolbar centered below a pinned capture, like a screenshot tool.
+///
+/// `pin` and `area` are `(x, y, width, height)` and `toolbar` is the toolbar window size
+/// including its transparent padding, all in window placement units; `anchor_width` is the
+/// width of the window's left part that is centered, so rows below it can grow to the right
+/// without moving it. `unit` is placement units per logical pixel, used for the fixed spacing.
+/// The toolbar moves above the capture, then inside its bottom edge, when there is no room below.
+fn docked_toolbar_origin(
+    pin: (f64, f64, f64, f64),
+    toolbar: (f64, f64),
+    anchor_width: f64,
+    area: (f64, f64, f64, f64),
+    unit: f64,
+) -> (f64, f64) {
+    let (pin_x, pin_y, pin_width, pin_height) = pin;
+    let (toolbar_width, toolbar_height) = toolbar;
+    let (area_x, area_y, area_width, area_height) = area;
+    let inset = TOOLBAR_INSET * unit;
+    let gap = DOCKED_TOOLBAR_GAP * unit;
+
+    // center the anchored part on the capture; its transparent padding is the same on both sides
+    let x = pin_x + (pin_width - anchor_width) / 2.0;
+    let max_x = (area_x + area_width - toolbar_width).max(area_x);
+    let x = x.clamp(area_x, max_x);
+
+    let below = pin_y + pin_height + gap - inset;
+    let above = pin_y - gap + inset - toolbar_height;
+    let y = if below + toolbar_height <= area_y + area_height {
+        below
+    } else if above >= area_y {
+        above
+    } else {
+        // a capture covering the whole screen keeps the toolbar inside its bottom edge
+        (pin_y + pin_height - toolbar_height)
+            .clamp(area_y, (area_y + area_height - toolbar_height).max(area_y))
+    };
+    (x, y)
+}
+
+/// Attach the toolbar window below the pinned capture.
+///
+/// Works from the pin frame TextGO placed rather than reading the pin window back, because
+/// macOS applies window moves later and Windows logical coordinates depend on each window's
+/// monitor.
+pub(crate) fn position_docked_toolbar(
+    _app: &AppHandle,
+    toolbar: &WebviewWindow,
+) -> Result<(), AppError> {
+    let frame = pin_frame().ok_or("No capture is pinned")?;
+    let center_x = frame.x + (frame.width / 2) as i32;
+    let center_y = frame.y + (frame.height / 2) as i32;
+    let monitor = monitor_at(toolbar, center_x, center_y)?
+        .or_else(|| toolbar.current_monitor().ok().flatten())
+        .ok_or("No monitor found")?;
+    let scale = monitor.scale_factor();
+    let work_area = monitor.work_area();
+    let toolbar_size = toolbar.outer_size()?;
+    let toolbar_scale = toolbar.scale_factor()?;
+
+    // placement units are logical points on macOS and physical pixels on Windows
+    #[cfg(target_os = "macos")]
+    let (physical_to_placement, unit) = (1.0 / scale, 1.0);
+    #[cfg(not(target_os = "macos"))]
+    let (physical_to_placement, unit) = (1.0, scale);
+    // the toolbar keeps its logical size on the pin's monitor
+    let toolbar_logical = (
+        toolbar_size.width as f64 / toolbar_scale,
+        toolbar_size.height as f64 / toolbar_scale,
+    );
+    let anchor_logical = DOCKED_TOOLBAR_ANCHOR
+        .lock()?
+        .map_or(toolbar_logical.0, |width| width.min(toolbar_logical.0));
+
+    let (x, y) = docked_toolbar_origin(
+        (
+            frame.x as f64,
+            frame.y as f64,
+            frame.width as f64,
+            frame.height as f64,
+        ),
+        (toolbar_logical.0 * unit, toolbar_logical.1 * unit),
+        anchor_logical * unit,
+        (
+            work_area.position.x as f64 * physical_to_placement,
+            work_area.position.y as f64 * physical_to_placement,
+            work_area.size.width as f64 * physical_to_placement,
+            work_area.size.height as f64 * physical_to_placement,
+        ),
+        unit,
+    );
+    #[cfg(target_os = "macos")]
+    toolbar.set_position(Position::Logical(LogicalPosition { x, y }))?;
+    #[cfg(not(target_os = "macos"))]
+    toolbar.set_position(Position::Physical(tauri::PhysicalPosition {
+        x: x.round() as i32,
+        y: y.round() as i32,
+    }))?;
+    Ok(())
+}
+
+/// Find the monitor containing a cursor location reported by enigo.
+///
+/// enigo reports physical pixels on Windows and logical points on macOS.
+pub(crate) fn monitor_at(
+    window: &WebviewWindow,
+    x: i32,
+    y: i32,
+) -> Result<Option<Monitor>, AppError> {
+    Ok(window.available_monitors()?.into_iter().find(|m| {
+        let pos = m.position();
+        let size = m.size();
+
+        // check against physical coordinates on Windows, logical on macOS
+        #[cfg(target_os = "windows")]
+        {
+            x >= pos.x
+                && x < pos.x + size.width as i32
+                && y >= pos.y
+                && y < pos.y + size.height as i32
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let scale = m.scale_factor();
+            let logical_x = (pos.x as f64 / scale) as i32;
+            let logical_y = (pos.y as f64 / scale) as i32;
+            let logical_width = (size.width as f64 / scale) as i32;
+            let logical_height = (size.height as f64 / scale) as i32;
+
+            x >= logical_x
+                && x < logical_x + logical_width
+                && y >= logical_y
+                && y < logical_y + logical_height
+        }
+    }))
+}
+
 /// Position a window near the mouse or selection with safe area constraints.
 fn position_window_near_cursor(window: &WebviewWindow, mouse: bool) -> Result<(), AppError> {
     // get cursor position (may be physical or logical depending on platform)
@@ -463,35 +658,7 @@ fn position_window_near_cursor(window: &WebviewWindow, mouse: bool) -> Result<()
     let window_height = window_size.height as i32;
 
     // get monitor at cursor position
-    let monitor = window
-        .available_monitors()?
-        .into_iter()
-        .find(|m| {
-            let pos = m.position();
-            let size = m.size();
-
-            // check against physical coordinates on Windows, logical on macOS
-            #[cfg(target_os = "windows")]
-            {
-                x >= pos.x
-                    && x < pos.x + size.width as i32
-                    && y >= pos.y
-                    && y < pos.y + size.height as i32
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let scale = m.scale_factor();
-                let logical_x = (pos.x as f64 / scale) as i32;
-                let logical_y = (pos.y as f64 / scale) as i32;
-                let logical_width = (size.width as f64 / scale) as i32;
-                let logical_height = (size.height as f64 / scale) as i32;
-
-                x >= logical_x
-                    && x < logical_x + logical_width
-                    && y >= logical_y
-                    && y < logical_y + logical_height
-            }
-        })
+    let monitor = monitor_at(window, x, y)?
         .or_else(|| window.current_monitor().ok().flatten())
         .ok_or_else(|| AppError::from("No monitor found"))?;
 
@@ -545,9 +712,103 @@ fn position_window_near_cursor(window: &WebviewWindow, mouse: bool) -> Result<()
     Ok(())
 }
 
+/// Whether the main window's page has finished loading.
+///
+/// The main window starts hidden when TextGO minimizes to the tray, so a load that stalls
+/// (seen with the dev server while every window loads at once) would otherwise only show up
+/// later as a blank window that never recovers.
+static MAIN_PAGE_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// When the main window's current load started, or was first found unfinished.
+static MAIN_PAGE_WAITING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+// how long a main page may take to load before showing the window loads it again
+const MAIN_PAGE_STALL: Duration = Duration::from_secs(10);
+
+/// Record page loads of every window.
+///
+/// A reload (a language change, or the dev server) runs a page's startup again, so the toolbar
+/// and popup must report again before events are sent to them.
+pub fn track_page_load(webview: &tauri::Webview, payload: &tauri::webview::PageLoadPayload<'_>) {
+    let loaded = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
+    debug!(
+        "{} window page {}: {}",
+        webview.label(),
+        if loaded { "loaded" } else { "loading" },
+        payload.url()
+    );
+    match webview.label() {
+        "main" => {
+            MAIN_PAGE_LOADED.store(loaded, Ordering::Relaxed);
+            if let Ok(mut since) = MAIN_PAGE_WAITING_SINCE.lock() {
+                *since = (!loaded).then(Instant::now);
+            }
+        }
+        "toolbar" if !loaded => TOOLBAR_INITIALIZED.store(false, Ordering::Relaxed),
+        "popup" if !loaded => POPUP_INITIALIZED.store(false, Ordering::Relaxed),
+        _ => {}
+    }
+}
+
+/// Whether a main page load that began at `since` has taken long enough to count as stalled.
+///
+/// Startup shows the main window before its first load can finish, so a load only counts as
+/// stalled once it has run for `MAIN_PAGE_STALL`; one never seen starting is timed from now.
+fn main_page_stalled(since: &mut Option<Instant>, now: Instant) -> bool {
+    let started = *since.get_or_insert(now);
+    if now.duration_since(started) < MAIN_PAGE_STALL {
+        return false;
+    }
+    // the new load gets the same time before it can be restarted again
+    *since = Some(now);
+    true
+}
+
+/// Load the main window's page again if its load has stalled.
+///
+/// With `destination`, the new load opens that route, because a page that is still loading
+/// cannot receive a navigation event. Returns whether the page was loaded again.
+fn reload_unfinished_main_page(window: &WebviewWindow, destination: Option<&str>) -> bool {
+    if MAIN_PAGE_LOADED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let stalled = MAIN_PAGE_WAITING_SINCE
+        .lock()
+        .map(|mut since| main_page_stalled(&mut since, Instant::now()))
+        .unwrap_or(false);
+    if !stalled {
+        return false;
+    }
+    // navigating restarts a load that is stuck; a page that never started has nothing to go back to
+    let result = match window.url() {
+        Ok(url) if url.scheme() != "about" => {
+            let target = destination
+                .and_then(|route| url.join(route).ok())
+                .unwrap_or(url);
+            log::warn!(
+                "Main window page never finished loading, loading {} again",
+                target
+            );
+            window.navigate(target)
+        }
+        _ => {
+            log::warn!("Main window page never finished loading, reloading it");
+            window.reload()
+        }
+    };
+    if let Err(error) = result {
+        log::error!("Failed to reload main window: {}", error);
+        return false;
+    }
+    true
+}
+
 /// Show and focus window.
 pub fn show_window(app: &AppHandle, label: &str) -> Option<WebviewWindow> {
     if let Some(window) = app.get_webview_window(label) {
+        if label == "main" {
+            reload_unfinished_main_page(&window, None);
+        }
         if window.is_minimized().unwrap_or(false) {
             // unminimize
             let _ = window.unminimize();
@@ -640,6 +901,77 @@ mod tests {
                 std::future::ready(())
             },
         ))
+    }
+
+    #[test]
+    fn docked_toolbar_prefers_below_then_above_then_inside_the_capture() {
+        let area = (0.0, 0.0, 1000.0, 800.0);
+        let toolbar = (210.0, 42.0);
+
+        // below the capture, centered on it
+        let (x, y) = docked_toolbar_origin((300.0, 100.0, 400.0, 200.0), toolbar, 210.0, area, 1.0);
+        assert_eq!(x, 300.0 + (400.0 - 210.0) / 2.0);
+        assert_eq!(y, 300.0 + DOCKED_TOOLBAR_GAP - TOOLBAR_INSET);
+
+        // no room below the capture
+        let (_, y) = docked_toolbar_origin((300.0, 500.0, 400.0, 290.0), toolbar, 210.0, area, 1.0);
+        assert_eq!(y, 500.0 - DOCKED_TOOLBAR_GAP + TOOLBAR_INSET - 42.0);
+
+        // full-screen capture keeps the toolbar inside it
+        let (_, y) = docked_toolbar_origin((0.0, 0.0, 1000.0, 800.0), toolbar, 210.0, area, 1.0);
+        assert_eq!(y, 800.0 - 42.0);
+
+        // narrow captures at either screen edge keep the toolbar on screen
+        let (x, _) = docked_toolbar_origin((0.0, 100.0, 50.0, 50.0), toolbar, 210.0, area, 1.0);
+        assert_eq!(x, 0.0);
+        let (x, _) = docked_toolbar_origin((980.0, 100.0, 20.0, 50.0), toolbar, 210.0, area, 1.0);
+        assert_eq!(x, 1000.0 - 210.0);
+
+        // physical pixels at 2x scale the fixed spacing too
+        let (x, y) = docked_toolbar_origin(
+            (600.0, 200.0, 800.0, 400.0),
+            (420.0, 84.0),
+            420.0,
+            (0.0, 0.0, 2000.0, 1600.0),
+            2.0,
+        );
+        assert_eq!(x, 600.0 + (800.0 - 420.0) / 2.0);
+        assert_eq!(y, 600.0 + (DOCKED_TOOLBAR_GAP - TOOLBAR_INSET) * 2.0);
+    }
+
+    #[test]
+    fn main_page_counts_as_stalled_only_after_loading_for_a_while() {
+        let start = Instant::now();
+        // showing the window during startup never restarts the first load
+        let mut since = None;
+        assert!(!main_page_stalled(&mut since, start));
+        assert_eq!(since, Some(start));
+        assert!(!main_page_stalled(
+            &mut since,
+            start + MAIN_PAGE_STALL - Duration::from_millis(1)
+        ));
+        // a load still unfinished after the stall time is restarted once, then timed again
+        let later = start + MAIN_PAGE_STALL;
+        assert!(main_page_stalled(&mut since, later));
+        assert_eq!(since, Some(later));
+        assert!(!main_page_stalled(
+            &mut since,
+            later + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn docked_toolbar_keeps_its_tool_row_centered_when_options_widen_it() {
+        let area = (0.0, 0.0, 1000.0, 800.0);
+        let pin = (300.0, 100.0, 400.0, 200.0);
+        let (row_only, _) = docked_toolbar_origin(pin, (210.0, 42.0), 210.0, area, 1.0);
+        let (with_options, _) = docked_toolbar_origin(pin, (330.0, 80.0), 210.0, area, 1.0);
+        assert_eq!(row_only, with_options);
+
+        // wider rows still stay on screen
+        let (x, _) =
+            docked_toolbar_origin((900.0, 100.0, 100.0, 50.0), (330.0, 80.0), 210.0, area, 1.0);
+        assert_eq!(x, 1000.0 - 330.0);
     }
 
     #[test]

@@ -60,6 +60,41 @@
         "focusable": false,
         "focus": false,
         "acceptFirstMouse": true
+      },
+      {
+        "label": "capture",
+        "url": "/capture",
+        "width": 800,
+        "height": 600,
+        "visible": false,
+        "shadow": false,
+        "decorations": false,
+        "transparent": true,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "focus": false,
+        "acceptFirstMouse": true,
+        "visibleOnAllWorkspaces": true
+      },
+      {
+        "label": "pin",
+        "url": "/pin",
+        "width": 200,
+        "height": 100,
+        "visible": false,
+        "shadow": true,
+        "decorations": false,
+        "transparent": true,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "focus": false,
+        "acceptFirstMouse": true
       }
     ],
     "security": {

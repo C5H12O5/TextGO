@@ -71,6 +71,9 @@ fn is_triple_click_tracked() -> bool {
     TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) || COPY_ON_SELECT.load(Ordering::Relaxed)
 }
 
+// delay before loading screenshot OCR models in the background after launch
+const OCR_WARM_UP_DELAY_SECS: u64 = 5;
+
 // global copy key setting (true = Ctrl+C, false = Ctrl+Insert)
 pub static USE_CTRL_C: AtomicBool = AtomicBool::new(false);
 
@@ -114,6 +117,93 @@ tauri_panel! {
     panel_event!(ToolbarPanelEventHandler {})
 }
 
+// define screenshot OCR selection panel for macOS
+// (a separate module because each tauri_panel! invocation imports the same helpers)
+#[cfg(target_os = "macos")]
+#[allow(clippy::unused_unit)] // panel_event! requires explicit unit return types
+mod capture_panel {
+    use crate::commands::abort_open_selection;
+    use tauri::{AppHandle, Manager, WebviewWindow};
+    use tauri_nspanel::{CollectionBehavior, PanelLevel, StyleMask, WebviewWindowExt};
+
+    tauri_nspanel::tauri_panel! {
+        panel!(CapturePanel {
+            config: {
+                // can't be the main window
+                can_become_main_window: false,
+                // receives Escape while selecting a region
+                can_become_key_window: true,
+                // covers fullscreen windows and the menu bar
+                is_floating_panel: true,
+                // doesn't hide when app deactivates
+                hides_on_deactivate: false
+            }
+        })
+
+        panel_event!(CapturePanelEventHandler {
+            window_did_resign_key(notification: &NSNotification) -> ()
+        })
+    }
+
+    /// Convert the capture window to a non-activating panel so the source app keeps focus.
+    pub fn setup(window: &WebviewWindow, app: &AppHandle) {
+        let Ok(panel) = window.to_panel::<CapturePanel>() else {
+            return;
+        };
+        let handler = CapturePanelEventHandler::new();
+
+        // cancel the selection when another window takes keyboard focus
+        let app_handle = app.clone();
+        handler.window_did_resign_key(move |_notification| {
+            abort_open_selection(&app_handle);
+        });
+
+        // above the menu bar, Dock and other floating panels
+        panel.set_level(PanelLevel::ScreenSaver.value());
+        panel.set_style_mask(StyleMask::empty().nonactivating_panel().into());
+        panel.set_collection_behavior(
+            CollectionBehavior::new()
+                .full_screen_auxiliary()
+                .can_join_all_spaces()
+                .into(),
+        );
+        panel.set_event_handler(Some(handler.as_ref()));
+    }
+}
+
+// define screenshot OCR pin panel for macOS
+#[cfg(target_os = "macos")]
+mod pin_panel {
+    use tauri::{Manager, WebviewWindow};
+    use tauri_nspanel::{CollectionBehavior, PanelLevel, StyleMask, WebviewWindowExt};
+
+    tauri_nspanel::tauri_panel! {
+        panel!(PinPanel {
+            config: {
+                // can't be the main window
+                can_become_main_window: false,
+                // receives Escape and copy shortcuts
+                can_become_key_window: true,
+                // floats above normal windows, below the toolbar
+                is_floating_panel: true,
+                // doesn't hide when app deactivates
+                hides_on_deactivate: false
+            }
+        })
+    }
+
+    /// Convert the pin window to a non-activating panel so the source app stays active.
+    pub fn setup(window: &WebviewWindow) {
+        let Ok(panel) = window.to_panel::<PinPanel>() else {
+            return;
+        };
+        // below the toolbar panel (level 5)
+        panel.set_level(PanelLevel::Floating.value());
+        panel.set_style_mask(StyleMask::empty().nonactivating_panel().into());
+        panel.set_collection_behavior(CollectionBehavior::new().full_screen_auxiliary().into());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // register single instance plugin
@@ -132,6 +222,8 @@ pub fn run() {
     }
 
     builder
+        // lets a main window whose first load stalled reload when it is shown
+        .on_page_load(track_page_load)
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_http::init())
@@ -204,6 +296,7 @@ pub fn run() {
             get_selection,
             get_clipboard_text,
             set_clipboard_text,
+            set_clipboard_image,
             clear_clipboard,
             execute_python,
             execute_javascript,
@@ -220,8 +313,19 @@ pub fn run() {
             show_about,
             check_accessibility,
             open_accessibility,
+            check_screen_recording,
+            open_screen_recording,
             get_app_id,
-            is_blocked
+            is_blocked,
+            cancel_capture,
+            finish_capture,
+            get_captured_image,
+            pin_image_ready,
+            close_pin,
+            move_pin,
+            get_pin_position,
+            get_pinned_capture,
+            recognize_captured_image
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
@@ -238,6 +342,15 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     input::start_mouse_listener();
+
+    // load the screenshot OCR models after startup settles, so the first capture is quick
+    let warm_up_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(OCR_WARM_UP_DELAY_SECS)).await;
+        if has_ocr_shortcut(&warm_up_handle) {
+            warm_up_ocr_engine(&warm_up_handle);
+        }
+    });
 
     // setup system tray
     initialize_tray(&app_handle)?;
@@ -345,6 +458,43 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
                             hide_window(&app_handle, "popup");
                         }
                     }
+                }
+            });
+        }),
+    );
+
+    // setup screenshot OCR selection window
+    setup_window(
+        app,
+        CAPTURE_WINDOW,
+        Some(|window: &WebviewWindow, app: &AppHandle| {
+            #[cfg(target_os = "macos")]
+            capture_panel::setup(window, app);
+
+            // cancel the selection when the overlay loses focus or is closed
+            let app_handle = app.clone();
+            window.on_window_event(move |event| match event {
+                #[cfg(not(target_os = "macos"))]
+                WindowEvent::Focused(false) => abort_open_selection(&app_handle),
+                WindowEvent::CloseRequested { .. } => abort_open_selection(&app_handle),
+                _ => {}
+            });
+        }),
+    );
+
+    // setup screenshot OCR pin window
+    setup_window(
+        app,
+        PIN_WINDOW,
+        Some(|window: &WebviewWindow, app: &AppHandle| {
+            #[cfg(target_os = "macos")]
+            pin_panel::setup(window);
+
+            // release the capture when the window is closed by the system, e.g. Alt+F4
+            let app_handle = app.clone();
+            window.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { .. } = event {
+                    dismiss_pin(&app_handle);
                 }
             });
         }),

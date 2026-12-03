@@ -268,6 +268,29 @@ pub(super) fn write_paste_text(text: String) -> Result<(), AppError> {
     run(|| Ok(CLIPBOARD.lock()?.as_ref()?.set_text(text)?))
 }
 
+/// Set clipboard image content from PNG bytes sent as the raw request body.
+#[tauri::command]
+pub async fn set_clipboard_image(request: tauri::ipc::Request<'_>) -> Result<(), AppError> {
+    let tauri::ipc::InvokeBody::Raw(png) = request.body() else {
+        return Err("Expected PNG bytes".into());
+    };
+    let png = png.clone();
+    let _transaction = CLIPBOARD_TRANSACTION.lock().await;
+    // the pasteboard keeps PNG data as it is, so it is not decoded and encoded again
+    #[cfg(target_os = "macos")]
+    {
+        let content = clipboard_rs::ClipboardContent::Other("public.png".into(), png);
+        run(move || Ok(CLIPBOARD.lock()?.as_ref()?.set(vec![content])?))
+    }
+    // Windows also needs a bitmap, which clipboard-rs builds from the decoded image
+    #[cfg(not(target_os = "macos"))]
+    {
+        use clipboard_rs::common::RustImage;
+        let image = clipboard_rs::RustImageData::from_bytes(&png)?;
+        run(move || Ok(CLIPBOARD.lock()?.as_ref()?.set_image(image)?))
+    }
+}
+
 /// Clear clipboard contents.
 #[tauri::command]
 pub async fn clear_clipboard() -> Result<(), AppError> {

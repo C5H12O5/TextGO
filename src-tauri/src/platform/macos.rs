@@ -288,6 +288,11 @@ fn get_frontmost_app_pid() -> Option<i32> {
     }
 }
 
+/// Check whether a focus target is TextGO itself.
+pub fn is_own_focus_target(target: FocusTarget) -> bool {
+    u32::try_from(target).is_ok_and(|pid| pid == std::process::id())
+}
+
 /// Capture the application that currently owns focus.
 pub fn get_focus_target() -> Option<FocusTarget> {
     get_frontmost_app_pid()

@@ -15,3 +15,6 @@ project.inlang/README.md
 
 # Static Assets
 static/
+
+# Vendored OCR models and configs
+src-tauri/models/**/*.yml

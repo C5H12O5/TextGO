@@ -32,6 +32,38 @@ pub(crate) fn get_shortcut_context(
     ))
 }
 
+/// Check whether a keyboard shortcut group starts a screenshot OCR selection.
+pub fn is_ocr_shortcut(app: &AppHandle, shortcut: &str) -> bool {
+    app.store(SETTINGS_STORE)
+        .map(|store| shortcut_uses_ocr(store.get("shortcuts").as_ref(), shortcut))
+        .unwrap_or(false)
+}
+
+/// Check whether any enabled shortcut group starts a screenshot OCR selection.
+pub fn has_ocr_shortcut(app: &AppHandle) -> bool {
+    app.store(SETTINGS_STORE)
+        .map(|store| any_ocr_shortcut(store.get("shortcuts").as_ref()))
+        .unwrap_or(false)
+}
+
+fn any_ocr_shortcut(shortcuts: Option<&Value>) -> bool {
+    shortcuts.and_then(Value::as_object).is_some_and(|groups| {
+        groups.values().any(|group| {
+            group.get("ocr").and_then(Value::as_bool) == Some(true)
+                && group.get("disabled").and_then(Value::as_bool) != Some(true)
+        })
+    })
+}
+
+/// OCR shortcut groups are keyboard shortcuts marked with `ocr: true` in the frontend settings.
+fn shortcut_uses_ocr(shortcuts: Option<&Value>, shortcut: &str) -> bool {
+    shortcuts
+        .and_then(|value| value.get(shortcut))
+        .and_then(|group| group.get("ocr"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Only enabled shortcut groups referencing an existing, non-empty predicate need appId.
 fn shortcut_uses_predicate(
     shortcuts: Option<&Value>,
@@ -364,6 +396,35 @@ mod tests {
                 "unregistered",
             ));
         }
+    }
+
+    #[test]
+    fn ocr_warm_up_needs_an_enabled_ocr_group() {
+        assert!(!any_ocr_shortcut(None));
+        assert!(!any_ocr_shortcut(Some(
+            &json!({ "Ctrl+A": { "rules": [] } })
+        )));
+        assert!(!any_ocr_shortcut(Some(
+            &json!({ "Ctrl+A": { "ocr": true, "disabled": true } })
+        )));
+        assert!(any_ocr_shortcut(Some(&json!({
+            "Ctrl+A": { "rules": [] },
+            "Ctrl+B": { "ocr": true }
+        }))));
+    }
+
+    #[test]
+    fn ocr_lookup_requires_the_current_group_to_be_marked() {
+        let shortcuts = json!({
+            "Meta+Digit1": { "mode": "toolbar", "rules": [], "ocr": true },
+            "Meta+Digit2": { "mode": "quiet", "rules": [] },
+            "Meta+Digit3": { "mode": "quiet", "rules": [], "ocr": false }
+        });
+        assert!(shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit1"));
+        assert!(!shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit2"));
+        assert!(!shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit3"));
+        assert!(!shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit4"));
+        assert!(!shortcut_uses_ocr(None, "Meta+Digit1"));
     }
 
     #[test]
