@@ -121,6 +121,7 @@ winreg = "0.55.0"
 windows = { version = "0.62.2", features = [
   "Foundation",
   "Foundation_Collections",
+  "Globalization",
   "Graphics_Imaging",
   "Media_Ocr",
   "Security_Cryptography",

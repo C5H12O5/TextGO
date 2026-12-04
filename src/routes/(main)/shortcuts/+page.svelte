@@ -16,7 +16,7 @@
     SHIFT_CLICK_SHORTCUT,
     TRIPLE_CLICK_SHORTCUT
   } from '$lib/constants';
-  import { formatShortcut, isMouseShortcut } from '$lib/helpers';
+  import { formatShortcut, isMouseShortcut, tooltip } from '$lib/helpers';
   import { KeyboardMouse, NoData } from '$lib/icons';
   import { m } from '$lib/paraglide/messages';
   import { manager } from '$lib/shortcut';
@@ -43,6 +43,9 @@
   import WarningIcon from 'phosphor-svelte/lib/WarningIcon';
   import { onMount, tick } from 'svelte';
   import { fly } from 'svelte/transition';
+
+  // the mode explain appears only once the pointer rests on the badge, not while passing over or clicking it
+  const MODE_EXPLAIN_DELAY = 600;
 
   // shortcut recorder
   let recorder: Recorder;
@@ -305,48 +308,51 @@
     {@const rules = shortcuts.current[shortcut].rules}
     {@const disabled = shortcuts.current[shortcut].disabled}
     {@const ocr = !!shortcuts.current[shortcut].ocr}
+    {@const modeExplain =
+      mode === 'toolbar'
+        ? ocr
+          ? m.ocr_pin_mode_explain()
+          : m.toolbar_mode_explain()
+        : ocr
+          ? m.ocr_quick_mode_explain()
+          : m.quiet_mode_explain()}
     <div data-shortcut={shortcut} in:fly={{ x: -15, duration: 150 }} out:fly={{ x: 15, duration: 150 }}>
       <div class="mt-4 flex items-center border-t border-dashed pt-4 pb-2">
         <Shortcut {shortcut} class={disabled ? 'text-inactive/50' : 'text-shortcut'} />
-        {#if ocr}
-          <!-- screenshot OCR always shows its results in the docked toolbar, so its mode cannot be switched;
-               a flat gray label, a shade deeper than the quiet badge, so it stands apart without looking clickable -->
-          <span
-            class="ml-4 badge border-transparent bg-base-content/8 text-base-content/80"
-            class:opacity-50={disabled}
-            class:opacity-80={!disabled}
-          >
-            <ScanIcon weight="bold" class="size-4" />
-            <span class="text-sm">{m.ocr_mode()}</span>
-          </span>
-        {:else}
-          <button
-            class="group ml-4 badge cursor-pointer bg-base-200 transition-all hover:opacity-100"
-            class:opacity-50={disabled}
-            class:opacity-80={!disabled}
-            class:border={mode === 'toolbar'}
-            class:gradient={mode === 'toolbar'}
-            class:shadow-sm={mode === 'toolbar'}
-            class:text-inactive={mode !== 'toolbar'}
-            onclick={() => {
-              // swap shortcut execution mode
-              const s = shortcuts.current[shortcut];
-              s.mode = s.mode === 'toolbar' ? 'quiet' : 'toolbar';
-            }}
-          >
-            <label class="swap swap-rotate group-hover:swap-active">
-              <ArrowsClockwiseIcon weight="bold" class="swap-on size-4" />
+        <!-- screenshot OCR groups switch modes like the others, shown as pin mode (toolbar) and quick mode (quiet) -->
+        <button
+          class="group ml-4 badge cursor-pointer bg-base-200 transition-all hover:opacity-100"
+          class:opacity-50={disabled}
+          class:opacity-80={!disabled}
+          class:border={mode === 'toolbar'}
+          class:gradient={mode === 'toolbar'}
+          class:shadow-sm={mode === 'toolbar'}
+          class:text-inactive={mode !== 'toolbar'}
+          use:tooltip={{ content: modeExplain, followCursor: true, delay: [MODE_EXPLAIN_DELAY, 0] }}
+          onclick={() => {
+            // swap shortcut execution mode
+            const s = shortcuts.current[shortcut];
+            s.mode = s.mode === 'toolbar' ? 'quiet' : 'toolbar';
+          }}
+        >
+          <label class="swap swap-rotate group-hover:swap-active">
+            <ArrowsClockwiseIcon weight="bold" class="swap-on size-4" />
+            {#if ocr}
+              <ScanIcon weight="bold" class="swap-off size-4" />
+            {:else}
               <ArrowCircleRightIcon weight="bold" class="swap-off size-4" />
-            </label>
-            <span class="text-sm">
-              {#if mode === 'toolbar'}
-                {m.toolbar_mode()}
-              {:else}
-                {m.quiet_mode()}
-              {/if}
-            </span>
-          </button>
-        {/if}
+            {/if}
+          </label>
+          <span class="text-sm">
+            {#if ocr}
+              {mode === 'toolbar' ? m.ocr_pin_mode() : m.ocr_quick_mode()}
+            {:else if mode === 'toolbar'}
+              {m.toolbar_mode()}
+            {:else}
+              {m.quiet_mode()}
+            {/if}
+          </span>
+        </button>
         <!-- Power's visible bounds sit 4 units below center in its 256-unit SVG viewBox. -->
         <Button
           icon={disabled ? PowerIcon : ProhibitInsetIcon}

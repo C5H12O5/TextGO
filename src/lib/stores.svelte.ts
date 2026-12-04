@@ -404,6 +404,9 @@ export const lmstudioHost = persisted<string>('lmstudioHost', '');
 // screenshot OCR engine
 export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system');
 
+// language Windows OCR reads as a BCP-47 tag; empty uses the user's profile languages
+export const ocrLanguage = persisted<string>('ocrLanguage', '');
+
 // recognize screenshots as soon as they are taken instead of waiting for the OCR button
 export const ocrAutoRecognize = persisted<boolean>('ocrAutoRecognize', true);
 

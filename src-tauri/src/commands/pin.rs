@@ -3,7 +3,6 @@ use super::capture::{clear_captured_image, CaptureRegion};
 use super::window::{position_docked_toolbar, restore_focus as restore_focus_target};
 use crate::error::AppError;
 use crate::platform::FocusTarget;
-use log::error;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -77,7 +76,7 @@ pub fn show_pin(
         app.run_on_main_thread(move || match app_handle.get_webview_panel(PIN_WINDOW) {
             // become key to receive Escape and copy shortcuts without activating TextGO
             Ok(panel) => panel.show_and_make_key(),
-            Err(_) => error!("Pin panel not found"),
+            Err(_) => log::error!("Pin panel not found"),
         })?;
     }
     #[cfg(not(target_os = "macos"))]

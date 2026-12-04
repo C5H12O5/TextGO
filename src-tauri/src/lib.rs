@@ -325,6 +325,7 @@ pub fn run() {
             move_pin,
             get_pin_position,
             get_pinned_capture,
+            get_ocr_languages,
             recognize_captured_image
         ])
         .build(tauri::generate_context!())

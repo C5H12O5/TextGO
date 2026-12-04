@@ -150,6 +150,8 @@
     cleaned.denoPath = '';
     cleaned.pythonPath = '';
     delete cleaned.popupWindowSize;
+    // OCR languages are installed per Windows system
+    delete cleaned.ocrLanguage;
 
     for (const key of ['autoStart', 'accessibility']) {
       if (Object.hasOwn(currentSettings, key)) {

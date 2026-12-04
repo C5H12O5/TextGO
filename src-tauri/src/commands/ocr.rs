@@ -1,9 +1,11 @@
 use super::capture::captured_image;
+use super::tray::localized_message;
 use crate::error::AppError;
 use log::{debug, warn};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use tauri::AppHandle;
 
 // small image of text; recognizing it once makes an engine load its models
 const WARM_UP_IMAGE: &[u8] = include_bytes!("../../models/ocr-warm-up.png");
@@ -11,6 +13,19 @@ const WARM_UP_IMAGE: &[u8] = include_bytes!("../../models/ocr-warm-up.png");
 // engines that have already been warmed up in this process
 static SYSTEM_WARMED: AtomicBool = AtomicBool::new(false);
 static BUILTIN_WARMED: AtomicBool = AtomicBool::new(false);
+
+// no installed language has Windows OCR support; shown to the user in the interface language
+const WINDOWS_OCR_UNAVAILABLE: &str =
+    "Windows OCR is unavailable. Install an OCR-capable language in Windows Settings > Time & language.";
+
+/// A language Windows OCR can recognize.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OcrLanguage {
+    /// BCP-47 tag, such as `zh-Hans-CN`
+    pub tag: String,
+    /// name in the Windows display language
+    pub name: String,
+}
 
 /// A recognized text line and where it appears in the captured image.
 ///
@@ -173,17 +188,21 @@ fn is_cjk(c: char) -> bool {
 /// Recognize text in a pinned capture.
 ///
 /// `engine` is `system` (Apple Vision / Windows.Media.Ocr) or `paddle_builtin` (bundled PP-OCRv6 models).
+/// `language` is the BCP-47 tag Windows OCR reads; without one, or when it is no longer installed,
+/// Windows uses the user's profile languages. Other engines choose languages themselves.
 /// Fails if `capture_id` is no longer pinned, so results never belong to another screenshot.
 #[tauri::command]
 pub async fn recognize_captured_image(
+    app: AppHandle,
     engine: String,
     capture_id: u64,
+    language: Option<String>,
 ) -> Result<OcrResult, AppError> {
     let image = captured_image(capture_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
         let result = match engine.as_str() {
-            "system" => recognize_system(&image),
+            "system" => recognize_system(&image, language.as_deref()),
             "paddle_builtin" => builtin::recognize(&image),
             other => Err(format!("Unsupported OCR engine: {}", other).into()),
         };
@@ -192,23 +211,54 @@ pub async fn recognize_captured_image(
     })
     .await
     .map_err(|e| e.to_string())?
+    .map_err(|error| localize_error(&app, error))
+}
+
+/// Show a failure the user can fix in the interface language; others keep their English details.
+fn localize_error(app: &AppHandle, error: AppError) -> AppError {
+    let key = match error.to_string().as_str() {
+        WINDOWS_OCR_UNAVAILABLE => "ocr_windows_unavailable",
+        _ => return error,
+    };
+    localized_message(app, key).map_or(error, AppError::from)
+}
+
+/// List the languages Windows OCR can recognize on this system; empty on other systems.
+#[tauri::command]
+pub async fn get_ocr_languages() -> Result<Vec<OcrLanguage>, AppError> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(winrt::languages)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
 }
 
 /// Recognize a sample image once so the engine's models are loaded before the first capture.
 ///
 /// Apple Vision needs 10-20 seconds for this on Intel Macs. Blocks the calling thread and
 /// does nothing if the engine has already been warmed up.
-pub fn warm_up_ocr(engine: &str) {
-    type Recognize = fn(&[u8]) -> Result<OcrResult, AppError>;
-    let (warmed, recognize): (&AtomicBool, Recognize) = match engine {
-        "paddle_builtin" => (&BUILTIN_WARMED, builtin::recognize),
-        _ => (&SYSTEM_WARMED, recognize_system),
+pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
+    let builtin = engine == "paddle_builtin";
+    let warmed = if builtin {
+        &BUILTIN_WARMED
+    } else {
+        &SYSTEM_WARMED
     };
     if warmed.swap(true, Ordering::Relaxed) {
         return;
     }
     let started = Instant::now();
-    match recognize(WARM_UP_IMAGE) {
+    let result = if builtin {
+        builtin::recognize(WARM_UP_IMAGE)
+    } else {
+        recognize_system(WARM_UP_IMAGE, language)
+    };
+    match result {
         Ok(_) => debug!("Warmed up {} OCR in {:?}", engine, started.elapsed()),
         Err(error) => {
             // let the next capture try again
@@ -219,15 +269,30 @@ pub fn warm_up_ocr(engine: &str) {
 }
 
 /// Recognize text with the operating system's OCR engine.
-fn recognize_system(image: &[u8]) -> Result<OcrResult, AppError> {
+fn recognize_system(image: &[u8], language: Option<&str>) -> Result<OcrResult, AppError> {
     #[cfg(target_os = "macos")]
     {
+        // Vision detects the language among the ones it supports
+        let _ = language;
         vision::recognize(image)
     }
     #[cfg(target_os = "windows")]
     {
-        winrt::recognize(image)
+        winrt::recognize(image, language)
     }
+}
+
+/// Size that fits an image within `max` pixels on each side, keeping its aspect ratio, or `None`
+/// if it already fits.
+#[cfg(any(target_os = "windows", test))]
+fn fit_within(width: u32, height: u32, max: u32) -> Option<(u32, u32)> {
+    let longest = width.max(height);
+    if longest <= max || max == 0 {
+        return None;
+    }
+    let scale = f64::from(max) / f64::from(longest);
+    let fit = |side: u32| ((f64::from(side) * scale).round() as u32).clamp(1, max);
+    Some((fit(width), fit(height)))
 }
 
 /// Join OCR words, omitting the spaces some engines insert between Chinese and Japanese characters.
@@ -716,8 +781,11 @@ mod vision {
 
 #[cfg(target_os = "windows")]
 mod winrt {
-    use super::{join_words, OcrLine, OcrResult};
+    use super::{join_words, OcrLanguage, OcrLine, OcrResult, WINDOWS_OCR_UNAVAILABLE};
     use crate::error::AppError;
+    use log::warn;
+    use windows::core::HSTRING;
+    use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Security::Cryptography::CryptographicBuffer;
@@ -760,30 +828,83 @@ mod winrt {
         Ok((info.width, info.height, pixels))
     }
 
-    /// Recognize text with Windows.Media.Ocr using the user's profile languages.
-    pub fn recognize(image: &[u8]) -> Result<OcrResult, AppError> {
+    /// Languages Windows OCR can recognize on this system.
+    pub fn languages() -> Result<Vec<OcrLanguage>, AppError> {
+        let _com = ComGuard::new();
+        let mut languages = Vec::new();
+        for language in OcrEngine::AvailableRecognizerLanguages().map_err(|e| e.to_string())? {
+            languages.push(OcrLanguage {
+                tag: language
+                    .LanguageTag()
+                    .map_err(|e| e.to_string())?
+                    .to_string(),
+                name: language
+                    .DisplayName()
+                    .map_err(|e| e.to_string())?
+                    .to_string(),
+            });
+        }
+        Ok(languages)
+    }
+
+    /// Create an engine for the chosen language. Without one, or when it can no longer be read,
+    /// the user's profile languages are used, then any language Windows OCR has installed.
+    fn create_engine(language: Option<&str>) -> Result<OcrEngine, AppError> {
+        if let Some(tag) = language.filter(|tag| !tag.is_empty()) {
+            let chosen = Language::CreateLanguage(&HSTRING::from(tag)).and_then(|language| {
+                if OcrEngine::IsLanguageSupported(&language)? {
+                    OcrEngine::TryCreateFromLanguage(&language).map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+            match chosen {
+                Ok(Some(engine)) => return Ok(engine),
+                Ok(None) => warn!("Windows OCR cannot read {}, using other languages", tag),
+                Err(error) => warn!("Failed to use {} for Windows OCR: {}", tag, error),
+            }
+        }
+        OcrEngine::TryCreateFromUserProfileLanguages()
+            .or_else(|_| {
+                let installed = OcrEngine::AvailableRecognizerLanguages()?.GetAt(0)?;
+                OcrEngine::TryCreateFromLanguage(&installed)
+            })
+            .map_err(|_| WINDOWS_OCR_UNAVAILABLE.into())
+    }
+
+    /// Recognize text with Windows.Media.Ocr in the chosen language.
+    pub fn recognize(image: &[u8], language: Option<&str>) -> Result<OcrResult, AppError> {
         let _com = ComGuard::new();
         let (width, height, pixels) = decode_bgra(image)?;
 
+        // Windows OCR rejects larger images, so oversized captures are read at a reduced size
+        // and the boxes are scaled back; resizing treats the BGRA channels like RGBA ones
         let max = OcrEngine::MaxImageDimension().map_err(|e| e.to_string())?;
-        if width > max || height > max {
-            return Err(format!(
-                "Selected area is too large for Windows OCR (max {} px)",
-                max
-            )
-            .into());
-        }
+        let (bitmap_width, bitmap_height, pixels) = match super::fit_within(width, height, max) {
+            Some((fit_width, fit_height)) => {
+                let original = image::RgbaImage::from_raw(width, height, pixels)
+                    .ok_or("Invalid captured image")?;
+                let resized = image::imageops::resize(
+                    &original,
+                    fit_width,
+                    fit_height,
+                    image::imageops::FilterType::Triangle,
+                );
+                (fit_width, fit_height, resized.into_raw())
+            }
+            None => (width, height, pixels),
+        };
+        let scale_x = f64::from(width) / f64::from(bitmap_width);
+        let scale_y = f64::from(height) / f64::from(bitmap_height);
 
-        let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| {
-            "Windows OCR is unavailable. Install an OCR-capable language in Windows Settings > Time & language."
-        })?;
+        let engine = create_engine(language)?;
         let buffer =
             CryptographicBuffer::CreateFromByteArray(&pixels).map_err(|e| e.to_string())?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
             &buffer,
             BitmapPixelFormat::Bgra8,
-            width as i32,
-            height as i32,
+            bitmap_width as i32,
+            bitmap_height as i32,
         )
         .map_err(|e| e.to_string())?;
         let result = engine
@@ -794,13 +915,14 @@ mod winrt {
         let mut lines = Vec::new();
         for line in result.Lines().map_err(|e| e.to_string())? {
             let mut texts = Vec::new();
-            // union of the word rectangles in image pixels
+            // union of the word rectangles in captured image pixels
             let mut bounds: Option<(f64, f64, f64, f64)> = None;
             for word in line.Words().map_err(|e| e.to_string())? {
                 texts.push(word.Text().map_err(|e| e.to_string())?.to_string());
                 let rect = word.BoundingRect().map_err(|e| e.to_string())?;
-                let (left, top) = (rect.X as f64, rect.Y as f64);
-                let (right, bottom) = (left + rect.Width as f64, top + rect.Height as f64);
+                let (left, top) = (f64::from(rect.X) * scale_x, f64::from(rect.Y) * scale_y);
+                let right = left + f64::from(rect.Width) * scale_x;
+                let bottom = top + f64::from(rect.Height) * scale_y;
                 bounds = Some(match bounds {
                     Some((l, t, r, b)) => (l.min(left), t.min(top), r.max(right), b.max(bottom)),
                     None => (left, top, right, bottom),
@@ -930,6 +1052,16 @@ mod tests {
             fragment("OCR", 162.0, 0.0, 60.0, 40.0),
         ]));
         assert_eq!(latin.text, "Screenshot OCR");
+    }
+
+    #[test]
+    fn oversized_images_fit_within_the_limit() {
+        assert_eq!(fit_within(800, 600, 10000), None);
+        assert_eq!(fit_within(10000, 40, 10000), None);
+        assert_eq!(fit_within(12000, 3000, 10000), Some((10000, 2500)));
+        assert_eq!(fit_within(3000, 15000, 10000), Some((2000, 10000)));
+        // a thin strip keeps at least one pixel
+        assert_eq!(fit_within(30000, 1, 10000), Some((10000, 1)));
     }
 
     #[test]

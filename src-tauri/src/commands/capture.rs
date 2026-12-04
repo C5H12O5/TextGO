@@ -314,7 +314,7 @@ pub fn start_capture(
             Err(error) => {
                 drop(current);
                 CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
-                report_ocr_error(&app, error.to_string());
+                report_ocr_error(&app, capture_failed_message(&app, &error));
                 return;
             }
         };
@@ -347,13 +347,24 @@ pub fn start_capture(
 
 /// Load the selected OCR engine's models in the background, e.g. while the user selects a region.
 pub fn warm_up_ocr_engine(app: &AppHandle) {
-    let engine = app
-        .store(SETTINGS_STORE)
-        .ok()
-        .and_then(|store| store.get("ocrEngine"))
-        .and_then(|engine| engine.as_str().map(str::to_string))
-        .unwrap_or_else(|| "system".to_string());
-    tauri::async_runtime::spawn_blocking(move || super::ocr::warm_up_ocr(&engine));
+    let store = app.store(SETTINGS_STORE).ok();
+    let setting = |key: &str| {
+        let value = store.as_ref()?.get(key)?;
+        value.as_str().map(str::to_string)
+    };
+    let engine = setting("ocrEngine").unwrap_or_else(|| "system".to_string());
+    let language = setting("ocrLanguage");
+    tauri::async_runtime::spawn_blocking(move || {
+        super::ocr::warm_up_ocr(&engine, language.as_deref())
+    });
+}
+
+/// Explain a failed screen grab in the interface language, followed by its cause.
+fn capture_failed_message(app: &AppHandle, error: &AppError) -> String {
+    match localized_message(app, "ocr_capture_failed") {
+        Some(message) => format!("{message}\n\n{error}"),
+        None => error.to_string(),
+    }
 }
 
 /// Grab the monitor under the cursor before the overlay covers it.

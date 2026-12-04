@@ -4,8 +4,11 @@ import type { OcrResult, Rule } from '$lib/types';
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { LONG_PRESS_SHORTCUT, OCR_EXCLUDED_ACTIONS } from './constants';
+import { LONG_PRESS_SHORTCUT, OCR_EXCLUDED_ACTIONS, SCRIPT_MARK } from './constants';
 import { isMouseShortcut } from './helpers';
+
+// how long the pin of a quiet mode screenshot shows what was done with its text before closing
+const QUIET_NOTICE_MS = 1000;
 
 /**
  * Update case ID in rules with given prefix.
@@ -144,9 +147,10 @@ export class Manager {
   }
 
   /**
-   * Show the capture toolbar for a pinned screenshot, then recognize it now or when requested.
+   * Handle a pinned screenshot by the mode of its shortcut.
    *
-   * OCR shortcuts always use the docked toolbar, whatever execution mode is stored for them.
+   * Toolbar mode, shown as Pin Mode, docks the toolbar and recognizes the capture now or when
+   * requested. Quiet mode, shown as Quick Mode, recognizes it right away and uses the text without a toolbar.
    *
    * @param shortcut - triggered OCR shortcut string
    * @param appId - application that was frontmost when the shortcut was pressed
@@ -155,19 +159,142 @@ export class Manager {
   private async handleCaptureEvent(shortcut: string, appId: string, captureId: number): Promise<void> {
     this.capture = { shortcut, appId, captureId };
     try {
-      await ocrAutoRecognize.ready;
+      await Promise.all([shortcuts.ready, ocrAutoRecognize.ready]);
       if (this.capture?.captureId !== captureId) {
         return;
       }
+      if (shortcuts.current[shortcut]?.mode === 'quiet') {
+        await this.recognizeQuietly(captureId);
+        return;
+      }
       const recognize = ocrAutoRecognize.current;
-      const payload = JSON.stringify({ rules: [], selection: '', docked: true, capture: { captureId, recognize } });
-      await invoke('show_toolbar', { payload, mouse: false, docked: true });
+      await this.showCaptureToolbar(captureId, recognize);
       if (recognize) {
         await this.recognizeCapture(captureId);
       }
     } catch (error) {
       console.error(`Failed to handle screenshot capture: ${error}`);
     }
+  }
+
+  /**
+   * Dock the toolbar below a pinned screenshot.
+   *
+   * @param captureId - pinned capture
+   * @param recognize - whether recognition is starting, so the toolbar shows progress instead of the OCR button
+   */
+  private async showCaptureToolbar(captureId: number, recognize: boolean): Promise<void> {
+    const payload = JSON.stringify({ rules: [], selection: '', docked: true, capture: { captureId, recognize } });
+    await invoke('show_toolbar', { payload, mouse: false, docked: true });
+  }
+
+  /**
+   * Recognize a capture taken by a quiet mode shortcut and use its text without the toolbar.
+   *
+   * The first matching rule runs on the text; without one, the text is copied. The pin only shows
+   * progress and a short notice before it closes. If recognition fails, the docked toolbar shows
+   * why and offers to try again.
+   *
+   * @param captureId - pinned capture
+   */
+  private async recognizeQuietly(captureId: number): Promise<void> {
+    const capture = this.capture;
+    if (capture?.captureId !== captureId || this.recognizingCapture === captureId) {
+      return;
+    }
+    this.recognizingCapture = captureId;
+    const isCurrent = () => this.capture?.captureId === captureId;
+    try {
+      await this.sendToPin({ captureId, recognizing: true });
+      let result: OcrResult;
+      try {
+        // load OCR clients only when a region has been captured
+        const { recognizeCapture } = await import('$lib/ocr');
+        result = await recognizeCapture(captureId);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`Screenshot OCR failed: ${reason}`);
+        if (isCurrent()) {
+          // the toolbar asks for this status once it is shown
+          this.captureStatus = { captureId, status: 'error', error: reason };
+          await this.sendToPin({ captureId, error: reason });
+          await this.showCaptureToolbar(captureId, false);
+        }
+        return;
+      }
+      if (!isCurrent()) {
+        return;
+      }
+      const text = result.text;
+      if (!text.trim()) {
+        await this.sendToPin({ captureId, ...result, notice: 'empty' });
+        this.closePinLater(captureId);
+        return;
+      }
+
+      const s = shortcuts.current[capture.shortcut];
+      const rulesList =
+        s && !s.disabled ? (s.rules ?? []).filter((rule) => !OCR_EXCLUDED_ACTIONS.has(rule.action)) : [];
+      const { matchOne } = await import('$lib/matcher');
+      const matched = rulesList.length > 0 ? await matchOne(text, rulesList, capture.appId) : null;
+      if (!isCurrent()) {
+        return;
+      }
+      if (matched) {
+        // output of earlier shortcuts must not land after this one's
+        const guard = createExecutionGuard();
+        // close the pin and give focus back to the source application before output
+        const { closed, focusRestored } = await invoke<{ closed: boolean; focusRestored: boolean }>('close_pin', {
+          captureId,
+          restoreFocus: true
+        });
+        if (!closed || !guard()) {
+          return;
+        }
+        // scripts may type, which would reach whatever application is in front
+        if (!focusRestored && matched.action.startsWith(SCRIPT_MARK)) {
+          console.warn(`Skipped ${matched.action}: the source application could not be focused`);
+          return;
+        }
+        // recognized text is not selected in any application, so a replacement is shown in a popup
+        const rule: Rule = {
+          ...matched,
+          preview: false,
+          outputMode: matched.outputMode === 'replace' ? 'popup' : matched.outputMode
+        };
+        await execute(rule, text, undefined, guard);
+        return;
+      }
+
+      await invoke('set_clipboard_text', { text });
+      if (isCurrent()) {
+        await this.sendToPin({ captureId, ...result, notice: 'copied' });
+        this.closePinLater(captureId);
+      }
+    } catch (error) {
+      console.error(`Failed to recognize screenshot: ${error}`);
+    } finally {
+      if (this.recognizingCapture === captureId) {
+        this.recognizingCapture = null;
+      }
+    }
+  }
+
+  /**
+   * Close the pin of a quiet mode capture once its notice has been seen, unless the user closed it
+   * or took another screenshot meanwhile.
+   *
+   * @param captureId - pinned capture
+   */
+  private closePinLater(captureId: number): void {
+    setTimeout(() => {
+      if (this.capture?.captureId !== captureId) {
+        return;
+      }
+      invoke('close_pin', { captureId, restoreFocus: true }).catch((error) => {
+        console.error(`Failed to close pin: ${error}`);
+      });
+    }, QUIET_NOTICE_MS);
   }
 
   // pinned capture waiting for recognition and the shortcut that took it

@@ -7,8 +7,17 @@
   import { onMount, tick } from 'svelte';
   import { fade } from 'svelte/transition';
 
-  // OCR result for a capture, sent by the main window
-  type OcrPayload = { captureId: number; recognizing?: boolean; text?: string; lines?: OcrLine[]; error?: string };
+  // OCR result for a capture, sent by the main window; quiet mode shortcuts add a notice of what
+  // was done with the text, shown until the main window closes the pin
+  type OcrNotice = 'copied' | 'empty';
+  type OcrPayload = {
+    captureId: number;
+    recognizing?: boolean;
+    text?: string;
+    lines?: OcrLine[];
+    error?: string;
+    notice?: OcrNotice;
+  };
 
   // recognized text size relative to its line box, which includes some space around the glyphs;
   // boxes that are too tall for their text are corrected by fitting the width
@@ -54,6 +63,12 @@
   // short confirmation after copying
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // notice sent with the result of a quiet mode shortcut
+  let notice: OcrNotice | null = $state(null);
+  const badge = $derived(
+    notice === 'empty' ? m.ocr_no_text() : notice === 'copied' || copied ? m.ocr_text_copied() : ''
+  );
 
   // result that arrived before the capture it belongs to was shown
   let pendingResult: OcrPayload | null = null;
@@ -261,6 +276,7 @@
     if (payload.captureId !== captureId) {
       return false;
     }
+    notice = payload.notice ?? null;
     if (payload.recognizing) {
       status = 'recognizing';
       return true;
@@ -322,6 +338,7 @@
     shapes = [];
     drawing = null;
     copied = false;
+    notice = null;
     window.getSelection()?.removeAllRanges();
   }
 
@@ -938,12 +955,12 @@
     </button>
   </div>
 
-  <!-- recognition status is shown in the docked toolbar -->
-  {#if copied && viewWidth >= 64 && viewHeight >= 24}
+  <!-- recognition status is shown in the docked toolbar, or by a notice in quiet mode -->
+  {#if badge && viewWidth >= 64 && viewHeight >= 24}
     <div
       class="pointer-events-none absolute bottom-1 left-1 max-w-[calc(100%-0.5rem)] truncate rounded-sm bg-black/70 px-1.5 py-0.5 text-xs text-white"
     >
-      {m.ocr_text_copied()}
+      {badge}
     </div>
   {/if}
 </div>
