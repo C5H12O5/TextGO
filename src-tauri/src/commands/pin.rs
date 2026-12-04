@@ -61,16 +61,18 @@ pub fn show_pin(
         app_id,
         frame: region,
     });
-    place_pin_window(app, region.x, region.y)?;
 
     #[cfg(target_os = "macos")]
     {
         use tauri_nspanel::ManagerExt;
 
+        // resize before moving: AppKit keeps the bottom-left corner when resizing, so a resize
+        // after the move would shift the pin by the change in height from the previous capture
         window.set_size(tauri::LogicalSize::new(
             region.width as f64,
             region.height as f64,
         ))?;
+        place_pin_window(app, region.x, region.y)?;
         // AppKit panels must be shown from the main thread
         let app_handle = app.clone();
         app.run_on_main_thread(move || match app_handle.get_webview_panel(PIN_WINDOW) {
@@ -81,6 +83,8 @@ pub fn show_pin(
     }
     #[cfg(not(target_os = "macos"))]
     {
+        // move first so a DPI change on the new monitor cannot override the final size
+        place_pin_window(app, region.x, region.y)?;
         window.set_size(tauri::PhysicalSize::new(region.width, region.height))?;
         window.show()?;
         window.set_always_on_top(false)?;

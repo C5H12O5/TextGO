@@ -403,14 +403,17 @@ fn show_capture_window(
         use tauri::{LogicalPosition, LogicalSize};
         use tauri_nspanel::ManagerExt;
 
+        // resize before moving: AppKit keeps the bottom-left corner when resizing, so a resize
+        // after the move would shift the overlay by the change in height (e.g. after a capture
+        // on a taller monitor) and leave part of the screen uncovered and clickable
+        window.set_size(LogicalSize::new(
+            size.width as f64 / scale_factor,
+            size.height as f64 / scale_factor,
+        ))?;
         // macOS positions windows in points, so use the target monitor's own scale factor
         window.set_position(LogicalPosition::new(
             position.x as f64 / scale_factor,
             position.y as f64 / scale_factor,
-        ))?;
-        window.set_size(LogicalSize::new(
-            size.width as f64 / scale_factor,
-            size.height as f64 / scale_factor,
         ))?;
         // AppKit panels must be shown from the main thread
         let app_handle = app.clone();
