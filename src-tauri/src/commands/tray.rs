@@ -1,5 +1,7 @@
 use crate::{error::AppError, SETTINGS_STORE};
 use serde::Deserialize;
+#[cfg(any(target_os = "macos", test))]
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State};
@@ -9,6 +11,13 @@ const DEFAULT_LOCALE: &str = "en";
 const ZH_CN_LOCALE: &str = "zh-CN";
 const EN_MESSAGES: &str = include_str!("../../../messages/en.json");
 const ZH_CN_MESSAGES: &str = include_str!("../../../messages/zh-CN.json");
+
+// the macOS menu bar draws a tray icon as tall as the image allows, up to the bar's full height;
+// the app icon is far taller, so it is padded to keep the glyph at the height used before
+#[cfg(any(target_os = "macos", test))]
+const MENU_BAR_ICON_HEIGHT: u32 = 22;
+#[cfg(any(target_os = "macos", test))]
+const TRAY_GLYPH_HEIGHT: u32 = 18;
 
 #[derive(Deserialize)]
 struct TrayLabels {
@@ -68,6 +77,19 @@ pub(crate) fn localized_message(app: &AppHandle, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Pad an icon with transparent rows above and below, so the macOS menu bar, which scales a tray
+/// icon down to `MENU_BAR_ICON_HEIGHT` points, draws the icon itself `TRAY_GLYPH_HEIGHT` points tall.
+#[cfg(any(target_os = "macos", test))]
+fn pad_menu_bar_icon(icon: &Image<'_>) -> Image<'static> {
+    let (width, height) = (icon.width(), icon.height());
+    let padded_height = (height * MENU_BAR_ICON_HEIGHT).div_ceil(TRAY_GLYPH_HEIGHT);
+    let top = (padded_height - height) / 2;
+    let row = width as usize * 4;
+    let mut rgba = vec![0; row * padded_height as usize];
+    rgba[row * top as usize..][..icon.rgba().len()].copy_from_slice(icon.rgba());
+    Image::new_owned(rgba, width, padded_height)
+}
+
 /// Initialize the tray with the saved application locale.
 pub fn initialize_tray(app: &AppHandle) -> Result<(), AppError> {
     let store = app.store(SETTINGS_STORE)?;
@@ -113,10 +135,13 @@ pub fn initialize_tray(app: &AppHandle) -> Result<(), AppError> {
         ],
     )?;
 
+    let icon = app.default_window_icon().unwrap().clone();
+    #[cfg(target_os = "macos")]
+    let icon = pad_menu_bar_icon(&icon);
     let builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         // drawn as a template on macOS so it follows the menu bar's light and dark appearance
-        .icon_templated(app.default_window_icon().unwrap().clone())
+        .icon_templated(icon)
         .show_menu_on_left_click(cfg!(not(target_os = "windows")))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "main_window" => {
@@ -221,6 +246,36 @@ mod tests {
     #[test]
     fn system_locale_is_used_when_saved_locale_is_missing() {
         assert_eq!(resolve_locale(None, Some("zh-CN")), "zh-CN");
+    }
+
+    #[test]
+    fn padded_menu_bar_icon_keeps_its_glyph_18_points_tall() {
+        let (width, height) = (512, 512);
+        let icon = Image::new_owned(
+            vec![255; width as usize * height as usize * 4],
+            width,
+            height,
+        );
+        let padded = pad_menu_bar_icon(&icon);
+        assert_eq!((padded.width(), padded.height()), (512, 626));
+
+        // the menu bar scales the padded image to its full height
+        let points = f64::from(MENU_BAR_ICON_HEIGHT) / f64::from(padded.height());
+        let glyph = f64::from(height) * points;
+        assert!((glyph - 18.0).abs() < 0.05, "{glyph} pt");
+
+        // the icon sits in the middle, between transparent rows of equal height
+        let rows: Vec<&[u8]> = padded.rgba().chunks(width as usize * 4).collect();
+        let opaque: Vec<usize> = (0..rows.len()).filter(|&y| rows[y][3] == 255).collect();
+        assert_eq!(opaque.len(), height as usize);
+        let (top, bottom) = (opaque[0], rows.len() - 1 - opaque[opaque.len() - 1]);
+        assert!(
+            top.abs_diff(bottom) <= 1,
+            "{top} rows above, {bottom} below"
+        );
+        assert!(rows[..top]
+            .iter()
+            .all(|row| row.iter().all(|&byte| byte == 0)));
     }
 
     #[test]
