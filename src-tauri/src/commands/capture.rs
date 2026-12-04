@@ -201,6 +201,37 @@ pub fn report_ocr_error(app: &AppHandle, message: impl Into<String>) {
         .show(|_| {});
 }
 
+/// Tell the user screenshot OCR needs screen recording, with a button to its settings page.
+///
+/// macOS shows its own permission prompt only the first time TextGO asks, so on later
+/// attempts this dialog is the way to the setting, like the Accessibility prompt.
+#[cfg(target_os = "macos")]
+fn report_screen_recording_required(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    log::warn!("Screenshot OCR needs screen recording permission");
+    let message = localized_message(app, "ocr_permission_required")
+        .unwrap_or_else(|| "Screen recording permission is required for screenshot OCR.".into());
+    let title = localized_message(app, "screenshot_ocr").unwrap_or_else(|| "TextGO".into());
+    let open = localized_message(app, "ocr_permission_open_settings")
+        .unwrap_or_else(|| "Open System Settings".into());
+    // the in-app buttons space out two Chinese characters ("取 消"); native alerts do not
+    let cancel = localized_message(app, "cancel")
+        .map(|label| label.replace(' ', ""))
+        .unwrap_or_else(|| "Cancel".into());
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(open, cancel))
+        .show(|open| {
+            // AppError logs a failure to open the page when it is created
+            if open {
+                let _ = super::permission::open_screen_recording();
+            }
+        });
+}
+
 /// Start a region selection for an OCR shortcut, or cancel the one in progress.
 ///
 /// The monitor under the mouse is grabbed first, so releasing the selection only crops
@@ -224,11 +255,11 @@ pub fn start_capture(
 
     #[cfg(target_os = "macos")]
     if !super::permission::has_screen_recording_access() {
-        // ask macOS to show its permission prompt; capture only works after access is granted
+        // ask macOS to show its permission prompt (it does only once), and point the user to
+        // the setting; capture only works after access is granted and TextGO restarts
         super::permission::request_screen_recording_access();
-        return Err(localized_message(app, "ocr_permission_required")
-            .unwrap_or_else(|| "Screen recording permission is required for screenshot OCR.".into())
-            .into());
+        report_screen_recording_required(app);
+        return Ok(());
     }
 
     let window = app
