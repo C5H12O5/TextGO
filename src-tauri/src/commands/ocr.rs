@@ -283,8 +283,12 @@ mod builtin {
     // the image edges, which is common when a single line is captured tightly
     const MARGIN: u32 = 16;
 
-    // longest side detection works at; larger images are scaled down to it (PaddleOCR default)
-    const DET_LIMIT: u32 = 960;
+    // longest side detection works at; larger images are scaled down to it. PaddleOCR's default
+    // of 960 shrinks a capture across a 5K display fivefold, which loses 11pt Retina text; this
+    // keeps about 0.8 pixels per point on displays up to 2560 points wide. Only captures larger
+    // than 960 pixels pay for it: detecting a whole 5K display takes about three times as long
+    // (under a second on an Intel Mac) and needs about 80 MB more while it runs
+    const DET_LIMIT: u32 = 2048;
 
     // loaded on first use and kept while OCR is in use
     static ENGINE: Mutex<Option<OcrEngine>> = Mutex::new(None);
@@ -509,16 +513,61 @@ mod builtin {
         }
 
         #[test]
+        fn small_text_in_a_capture_across_a_5k_display_is_recognized() {
+            let encode = |image: &image::RgbImage| {
+                let mut png = Vec::new();
+                image
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .unwrap();
+                png
+            };
+            // three lines of text about 21 px tall, like 10.5pt type on a Retina display
+            let text = image::load_from_memory(super::super::WARM_UP_IMAGE)
+                .unwrap()
+                .into_rgb8();
+            let (width, height) = text.dimensions();
+            let text = image::imageops::resize(
+                &text,
+                width * 3 / 4,
+                height * 3 / 4,
+                image::imageops::FilterType::Triangle,
+            );
+            // the same text at the left of a capture as wide as a 5K display
+            let mut capture = image::RgbImage::from_pixel(5088, 688, super::border_color(&text));
+            image::imageops::replace(&mut capture, &text, 40, 260);
+
+            let alone = super::recognize(&encode(&text)).unwrap();
+            assert_eq!(alone.lines.len(), 3, "{:?}", alone.text);
+            let wide = super::recognize(&encode(&capture)).unwrap();
+            // look-alike glyphs such as O and 0 may be read differently from the tight capture,
+            // but scaling the wide capture down for detection must not lose lines or characters
+            let lengths = |result: &super::super::OcrResult| -> Vec<usize> {
+                let lines = result.lines.iter();
+                lines.map(|line| line.text.chars().count()).collect()
+            };
+            assert_eq!(
+                lengths(&wide),
+                lengths(&alone),
+                "{:?} instead of {:?}",
+                wide.text,
+                alone.text
+            );
+        }
+
+        #[test]
         fn padding_keeps_detection_from_squashing_text() {
             let sizes = [
                 (64, 18),
                 (300, 40),
                 (1100, 26),
                 (2000, 56),
+                (4000, 56),
                 (56, 2000),
                 (1000, 1000),
                 (1240, 470),
                 (2880, 1800),
+                (3840, 2160),
+                (5120, 2880),
             ];
             for (width, height) in sizes {
                 let (padded_width, padded_height) = super::padded_size(width, height);
@@ -541,7 +590,10 @@ mod builtin {
                 }
             }
             assert_eq!(super::padded_size(300, 40), (352, 96));
-            assert_eq!(super::padded_size(2000, 56), (2032, 136));
+            // within the limit, both sides are rounded up to a multiple of 32
+            assert_eq!(super::padded_size(2000, 56), (2048, 96));
+            // beyond it, the short side grows so that it scales to a multiple of 32
+            assert_eq!(super::padded_size(4000, 56), (4032, 126));
         }
     }
 }
