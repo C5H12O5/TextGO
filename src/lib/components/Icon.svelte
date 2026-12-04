@@ -77,7 +77,7 @@
         // preserve IDs because SVG images are isolated from the page
         SANITIZE_DOM: false,
         RETURN_DOM_FRAGMENT: true
-      }).firstElementChild;
+      })?.firstElementChild;
       if (svg?.localName !== 'svg') {
         return;
       }

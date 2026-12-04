@@ -143,8 +143,8 @@
                 theme.current = checked ? 'light' : 'dark';
               }}
             />
-            <Moon class="size-5 swap-off" />
-            <Sun class="size-5 swap-on" />
+            <Moon class="swap-off size-5" />
+            <Sun class="swap-on size-5" />
           </label>
         {/if}
         <!-- history -->

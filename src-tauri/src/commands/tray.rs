@@ -115,8 +115,8 @@ pub fn initialize_tray(app: &AppHandle) -> Result<(), AppError> {
 
     let builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
-        .icon(app.default_window_icon().unwrap().clone())
-        .icon_as_template(true)
+        // drawn as a template on macOS so it follows the menu bar's light and dark appearance
+        .icon_templated(app.default_window_icon().unwrap().clone())
         .show_menu_on_left_click(cfg!(not(target_os = "windows")))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "main_window" => {

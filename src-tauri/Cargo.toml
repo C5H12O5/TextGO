@@ -47,24 +47,24 @@ name = "textgo_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.7.4", features = [] }
+tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
 textgo-delta = { path = "delta" }
-tauri = { version = "2.12.5", features = ["macos-private-api", "tray-icon"] }
+tauri = { version = "2.13.0", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-os = "2.4.0"
-tauri-plugin-fs = "2.7.1"
-tauri-plugin-store = "2.5.0"
-tauri-plugin-dialog = "2.8.4"
-tauri-plugin-opener = "2.7.2"
+tauri-plugin-fs = "2.8.0"
+tauri-plugin-store = "2.5.1"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-opener = "2.7.3"
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4.0"
 tauri-plugin-autostart = "2.7.0"
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-global-shortcut = "2.4.1"
 tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
-tauri-plugin-http = { version = "2.8.3", features = ["unsafe-headers"] }
-tauri-plugin-log = { version = "2.10.1", features = ["colored"] }
+tauri-plugin-http = { version = "2.10.0", features = ["unsafe-headers"] }
+tauri-plugin-log = { version = "2.10.2", features = ["colored"] }
 log = "0.4.35"
 fern = "0.7.1"
 tokio = { version = "1.54.1", features = ["process", "rt-multi-thread"] }
@@ -93,7 +93,7 @@ png = "0.18.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
-objc2 = "0.6.4"
+objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSFilePromiseReceiver", "NSPasteboard", "NSPasteboardItem", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "std",
@@ -105,7 +105,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 core-graphics = { version = "0.25.0", features = ["elcapitan"] }
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", rev = "da9c9a8" }
-plist = "1.10.3"
+plist = "1.10.5"
 objc2-vision = { version = "0.3.2", default-features = false, features = [
   "std",
   "objc2-core-foundation",
