@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use std::sync::OnceLock;
 use tauri::Manager;
 use windows::core::Owned;
 use windows::Win32::Foundation::{
@@ -58,16 +59,24 @@ pub(crate) struct ClipboardSnapshot {
 // None is selected into a DC, borrowed from its producer, or used concurrently.
 unsafe impl Send for ClipboardSnapshot {}
 
-fn clipboard_window() -> Result<isize, AppError> {
-    let app = crate::APP_HANDLE
-        .lock()?
-        .clone()
-        .ok_or("Missing application handle")?;
-    Ok(app
+// The main window is hidden on close and lives until exit. Resolve its handle on
+// the UI thread before starting the listener, never while holding the clipboard.
+static CLIPBOARD_WINDOW: OnceLock<isize> = OnceLock::new();
+
+pub(crate) fn init_clipboard_window(app: &tauri::AppHandle) -> Result<(), AppError> {
+    let window = app
         .get_webview_window("main")
-        .ok_or("Missing main window")?
-        .hwnd()?
-        .0 as isize)
+        .ok_or("Missing main window")?;
+    CLIPBOARD_WINDOW
+        .set(window.hwnd()?.0 as isize)
+        .map_err(|_| "Clipboard window already initialized".into())
+}
+
+fn clipboard_window() -> Result<isize, AppError> {
+    CLIPBOARD_WINDOW
+        .get()
+        .copied()
+        .ok_or_else(|| "Clipboard window not initialized".into())
 }
 
 impl ClipboardSnapshot {

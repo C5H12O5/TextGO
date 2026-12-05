@@ -413,6 +413,24 @@ pub(crate) fn clipboard_revision() -> Option<u64> {
     }
 }
 
+pub(crate) fn copy_modifiers() -> tauri_plugin_global_shortcut::Modifiers {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags as Flags};
+    use tauri_plugin_global_shortcut::Modifiers;
+
+    let flags = NSEvent::modifierFlags_class();
+    let mut modifiers = Modifiers::empty();
+    for (flag, modifier) in [
+        (Flags::Command, Modifiers::SUPER),
+        (Flags::Control, Modifiers::CONTROL),
+        (Flags::Option, Modifiers::ALT),
+        (Flags::Shift, Modifiers::SHIFT),
+        (Flags::Function, Modifiers::FN),
+    ] {
+        modifiers.set(modifier, flags.contains(flag));
+    }
+    modifiers
+}
+
 pub(crate) fn send_automatic_copy(
     source: super::SelectionWindow,
     allowed: impl FnOnce() -> bool,

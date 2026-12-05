@@ -127,7 +127,6 @@ pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetClipboardSequenceNumber() -> u32;
-    fn GetAsyncKeyState(key: i32) -> i16;
 }
 
 pub(crate) fn clipboard_revision() -> Option<u64> {
@@ -135,11 +134,23 @@ pub(crate) fn clipboard_revision() -> Option<u64> {
     (revision != 0).then_some(u64::from(revision))
 }
 
+pub(crate) fn copy_modifiers() -> tauri_plugin_global_shortcut::Modifiers {
+    use tauri_plugin_global_shortcut::Modifiers;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+
+    let down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 };
+    let mut modifiers = Modifiers::empty();
+    modifiers.set(Modifiers::CONTROL, down(VK_CONTROL));
+    modifiers.set(Modifiers::SHIFT, down(VK_SHIFT));
+    modifiers.set(Modifiers::ALT, down(VK_MENU));
+    modifiers.set(Modifiers::SUPER, down(VK_LWIN) || down(VK_RWIN));
+    modifiers
+}
+
 pub(crate) fn copy_modifier_down() -> bool {
-    // Shift, Ctrl, Alt (including AltGr), left and right Windows keys.
-    [0x10, 0x11, 0x12, 0x5b, 0x5c]
-        .iter()
-        .any(|&key| unsafe { GetAsyncKeyState(key) < 0 })
+    !copy_modifiers().is_empty()
 }
 
 fn window_class(source: super::SelectionWindow) -> String {

@@ -152,6 +152,7 @@ async fn get_selection_fallback(
 // publishes its text or the normal copy timeout expires, even if the switch changes.
 pub(super) async fn wait_for_copied_text(
     max_wait_ms: u64,
+    check_in_place: bool,
     mut read: impl FnMut(bool) -> Result<String, AppError>,
     accept: impl FnOnce() -> bool,
 ) -> String {
@@ -160,10 +161,10 @@ pub(super) async fn wait_for_copied_text(
     let attempts = max_wait_ms / INTERVAL_MS;
     for attempt in 0..attempts {
         tokio::time::sleep(Duration::from_millis(INTERVAL_MS)).await;
-        // Revisions are cheap to poll. Comparing an unchanged board can read a
-        // large string, so check it less often and once more before timing out.
-        let probe_unchanged =
-            attempt % (IN_PLACE_INTERVAL_MS / INTERVAL_MS) == 0 || attempt + 1 == attempts;
+        // AppKit can update text in place. On Windows leave the clipboard free
+        // for the source, then request delayed rendering once before timing out.
+        let probe_unchanged = attempt + 1 == attempts
+            || (check_in_place && attempt % (IN_PLACE_INTERVAL_MS / INTERVAL_MS) == 0);
         if let Ok(text) = read(probe_unchanged) {
             if !text.is_empty() {
                 return if accept() { text } else { String::new() };

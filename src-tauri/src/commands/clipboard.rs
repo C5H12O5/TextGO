@@ -291,7 +291,7 @@ pub(super) fn manual_copy_version() -> u64 {
 
 /// Get clipboard text content.
 #[tauri::command]
-pub fn get_clipboard_text() -> Result<String, AppError> {
+pub async fn get_clipboard_text() -> Result<String, AppError> {
     run(|| match CLIPBOARD.lock()?.as_ref()?.get_text() {
         Ok(text) => Ok(text),
         Err(_) => Ok(String::new()),
@@ -520,6 +520,7 @@ async fn wait_for_automatic_reply<B: AutomaticBoard>(
             reader.hold(|clipboard| {
                 read_changed_text(
                     baseline,
+                    expired && cfg!(target_os = "windows"),
                     || reader.revision(),
                     || B::observe(clipboard, expired).map(Some),
                 )
@@ -668,9 +669,15 @@ fn automatic_reply(
 
 fn read_changed_text<T>(
     baseline: u64,
+    request_delayed: bool,
     revision: impl Fn() -> Option<u64>,
-    read: impl FnOnce() -> Result<Option<T>, AppError>,
+    mut read: impl FnMut() -> Result<Option<T>, AppError>,
 ) -> Result<Option<(u64, T)>, AppError> {
+    if request_delayed && revision() == Some(baseline) {
+        // A final request can cause the Windows owner to render its reply. Only
+        // accept data read under a confirmed new sequence below.
+        let _ = read();
+    }
     let Some(current) = revision().filter(|&v| v != baseline) else {
         return Ok(None);
     };
@@ -741,34 +748,40 @@ fn chromium_line_copy(mut data: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-/// The selection and paste paths both need the formats, text and revision from
-/// the same board. A delayed format or a manual copy can change it during capture.
+/// A delayed format or manual copy can change the board during capture. AppKit
+/// also allows the same owner to change its text without changing the revision.
 fn stable_snapshot<T>(
     stamp: impl Fn() -> ReadStart,
-    read_text: impl Fn() -> Result<String, AppError>,
+    read_text: Option<impl Fn() -> Result<String, AppError>>,
     capture: impl Fn() -> Result<T, AppError>,
-) -> Result<(T, ReadStart, Arc<str>), AppError> {
+) -> Result<(T, ReadStart, Option<Arc<str>>), AppError> {
     for _ in 0..3 {
         let before = stamp();
-        let text = read_text()?;
+        let text = read_text.as_ref().map(|read| read()).transpose()?;
         let snapshot = capture();
-        if stamp() == before && read_text()? == text && stamp() == before {
-            return Ok((snapshot?, before, text.into()));
+        if stamp() != before {
+            continue;
         }
+        if let (Some(read), Some(original)) = (&read_text, &text) {
+            if read()? != *original || stamp() != before {
+                continue;
+            }
+        }
+        return Ok((snapshot?, before, text.map(Into::into)));
     }
     Err("Clipboard kept changing during backup".into())
 }
 
 fn backup(
     clipboard: &ClipboardContext,
-) -> Result<(platform::ClipboardSnapshot, ReadStart, Arc<str>), AppError> {
+) -> Result<(platform::ClipboardSnapshot, ReadStart, Option<Arc<str>>), AppError> {
     stable_snapshot(
         ReadStart::sample,
-        || match clipboard.get_text() {
+        cfg!(target_os = "macos").then_some(|| match clipboard.get_text() {
             Ok(text) => Ok(text),
             Err(error) if clipboard.has(ContentFormat::Text) => Err(error.into()),
             Err(_) => Ok(String::new()),
-        },
+        }),
         platform::ClipboardSnapshot::capture_available,
     )
 }
@@ -796,7 +809,8 @@ where
         let (snapshot, stamp, old_text) = backup(clipboard)?;
         let mut allowed = false;
         let pasted = platform::write_clipboard_text_if(&text, || {
-            allowed = same_owner_text(clipboard, &old_text) && stamp == ReadStart::sample();
+            allowed =
+                same_owner_text(clipboard, old_text.as_deref()) && stamp == ReadStart::sample();
             allowed
         })?;
         if !allowed {
@@ -810,7 +824,7 @@ where
             let clipboard = CLIPBOARD.lock()?;
             let clipboard = clipboard.as_ref()?;
             snapshot.restore_if(|| {
-                same_owner_text(clipboard, &temporary_text)
+                same_owner_text(clipboard, Some(&temporary_text))
                     && paste_restores_backup(
                         manual_copy_version() != manual,
                         pasted,
@@ -859,13 +873,13 @@ impl ReadStart {
 
 // Win32 guards the sequence number with OpenClipboard. AppKit owners can also
 // change text in place without incrementing changeCount.
-fn same_owner_text(_clipboard: &ClipboardContext, _expected: &str) -> bool {
+fn same_owner_text(_clipboard: &ClipboardContext, _expected: Option<&str>) -> bool {
     #[cfg(target_os = "macos")]
     {
-        match _clipboard.get_text() {
-            Ok(text) => text == _expected,
-            Err(_) => _expected.is_empty() && !_clipboard.has(ContentFormat::Text),
-        }
+        _expected.is_none_or(|expected| match _clipboard.get_text() {
+            Ok(text) => text == expected,
+            Err(_) => expected.is_empty() && !_clipboard.has(ContentFormat::Text),
+        })
     }
     #[cfg(target_os = "windows")]
     {
@@ -894,6 +908,7 @@ pub(super) async fn read_clipboard_selection(
         let mut observed = None;
         let text = super::selection::wait_for_copied_text(
             timeout_ms,
+            old_text.is_some(),
             |probe_unchanged| {
                 let (text, revision) =
                     get_copied_text(baseline.revision, old_text.clone(), probe_unchanged)?;
@@ -911,7 +926,7 @@ pub(super) async fn read_clipboard_selection(
             let written = !text.is_empty()
                 || if kept_board {
                     current.is_some_and(|r| Some(r) != baseline.revision)
-                        || !same_owner_text(clipboard, &old_text)
+                        || !same_owner_text(clipboard, old_text.as_deref())
                 } else {
                     clipboard
                         .available_formats()
@@ -928,7 +943,7 @@ pub(super) async fn read_clipboard_selection(
                 || {
                     // Check again after the native backup has prepared its data for writing.
                     snapshot.restore_if(|| {
-                        (text.is_empty() || same_owner_text(clipboard, &text))
+                        (text.is_empty() || same_owner_text(clipboard, Some(&text)))
                             && restores_backup(kept_board, written, manual_copy_version() != manual)
                             && expected == platform::clipboard_revision()
                     })
@@ -942,22 +957,45 @@ pub(super) async fn read_clipboard_selection(
 
 fn get_copied_text(
     baseline: Option<u64>,
-    old_text: Arc<str>,
+    old_text: Option<Arc<str>>,
     probe_unchanged: bool,
 ) -> Result<(String, Option<u64>), AppError> {
     run(move || {
-        let before = platform::clipboard_revision();
-        if !probe_unchanged && baseline.is_some() && before == baseline {
-            return Ok((String::new(), None));
-        }
-        let text = CLIPBOARD.lock()?.as_ref()?.get_text().unwrap_or_default();
-        let revision = platform::clipboard_revision();
-        if before == revision && reply_written(baseline, revision, &old_text, &text) {
-            Ok((text, revision))
-        } else {
-            Ok((String::new(), None))
-        }
+        read_copy_reply(
+            baseline,
+            old_text.as_deref(),
+            probe_unchanged,
+            platform::clipboard_revision,
+            || Ok(CLIPBOARD.lock()?.as_ref()?.get_text().unwrap_or_default()),
+        )
     })
+}
+
+fn read_copy_reply(
+    baseline: Option<u64>,
+    original: Option<&str>,
+    probe_unchanged: bool,
+    revision: impl Fn() -> Option<u64>,
+    read_text: impl Fn() -> Result<String, AppError>,
+) -> Result<(String, Option<u64>), AppError> {
+    let mut before = revision();
+    if !probe_unchanged && baseline.is_some() && before == baseline {
+        return Ok((String::new(), None));
+    }
+    // GetClipboardData can itself render delayed text and advance the Windows
+    // sequence. Read again under the new revision, including on the last poll.
+    for _ in 0..2 {
+        let text = read_text()?;
+        let after = revision();
+        if before == after {
+            if reply_written(baseline, after, original, &text) {
+                return Ok((text, after));
+            }
+            break;
+        }
+        before = after;
+    }
+    Ok((String::new(), None))
 }
 
 fn finish_read(
@@ -997,8 +1035,15 @@ fn finish_read(
     restored.map(|_| ())
 }
 
-fn reply_written(baseline: Option<u64>, current: Option<u64>, original: &str, text: &str) -> bool {
-    baseline.is_none() || current.is_some_and(|r| Some(r) != baseline) || text != original
+fn reply_written(
+    baseline: Option<u64>,
+    current: Option<u64>,
+    original: Option<&str>,
+    text: &str,
+) -> bool {
+    baseline.is_none()
+        || current.is_some_and(|r| Some(r) != baseline)
+        || original.is_some_and(|old| text != old)
 }
 
 fn restores_backup(kept_board: bool, written: bool, manual_copy: bool) -> bool {
@@ -1219,6 +1264,7 @@ mod tests {
         assert_eq!(
             read_changed_text::<()>(
                 21,
+                false,
                 || revision.get(),
                 || panic!("still the original clipboard")
             )
@@ -1227,12 +1273,13 @@ mod tests {
         );
         revision.set(Some(22));
         assert_eq!(
-            read_changed_text(21, || revision.get(), read).unwrap(),
+            read_changed_text(21, false, || revision.get(), read).unwrap(),
             Some((22, ("same text", "<b>same text</b>")))
         );
         assert_eq!(
             read_changed_text(
                 21,
+                false,
                 || revision.get(),
                 || {
                     revision.set(Some(23));
@@ -1240,6 +1287,31 @@ mod tests {
                 }
             )
             .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn final_automatic_probe_only_accepts_a_rendered_new_revision() {
+        let revision = Cell::new(Some(4));
+        let reads = Cell::new(0);
+        let result = read_changed_text(
+            4,
+            true,
+            || revision.get(),
+            || {
+                reads.set(reads.get() + 1);
+                if revision.replace(Some(5)) == Some(4) {
+                    return Ok(Some("unconfirmed"));
+                }
+                Ok(Some("selection"))
+            },
+        )
+        .unwrap();
+        assert_eq!(result, Some((5, "selection")));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(
+            read_changed_text(5, true, || revision.get(), || Ok(Some("old text"))).unwrap(),
             None
         );
     }
@@ -1532,6 +1604,7 @@ mod tests {
                 state.manual_copy(enabled, Instant::now());
                 let text = wait_for_copied_text(
                     100,
+                    false,
                     |_| Ok("keyboard selection".into()),
                     || guard.matches(&state),
                 )
@@ -1624,19 +1697,74 @@ mod tests {
     #[test]
     fn fallback_accepts_new_revisions_and_in_place_text_but_ignores_the_original() {
         assert!(
-            !reply_written(Some(3), Some(3), "old", "old"),
+            !reply_written(Some(3), Some(3), Some("old"), "old"),
             "the backed-up board itself"
         );
         assert!(
-            !reply_written(Some(3), None, "old", "old"),
+            !reply_written(Some(3), None, Some("old"), "old"),
             "an unknown revision is not a reply"
         );
-        assert!(reply_written(Some(3), Some(4), "old", "old"));
-        assert!(reply_written(Some(3), Some(3), "old", "selected"));
+        assert!(reply_written(Some(3), Some(4), None, "old"));
+        assert!(reply_written(Some(3), Some(3), Some("old"), "selected"));
         assert!(
-            reply_written(None, None, "", "selected"),
+            reply_written(None, None, None, "selected"),
             "only the reply can add text to a cleared board"
         );
+    }
+
+    #[test]
+    fn windows_waits_for_a_revision_and_requests_delayed_text_at_timeout() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // An eager copy publishes on poll 3. A delayed copy publishes on the
+            // first GetClipboardData. An unanswered copy leaves the old board intact.
+            for (eager, delayed, expected_polls, expected_reads) in [
+                (true, false, 3, 1),
+                (false, true, 10, 2),
+                (false, false, 10, 1),
+            ] {
+                let sequence = Cell::new(7);
+                let mut polls = 0;
+                let reads = Cell::new(0);
+                let text = wait_for_copied_text(
+                    50,
+                    false,
+                    |probe| {
+                        polls += 1;
+                        if eager && polls == 3 {
+                            sequence.set(8);
+                        }
+                        let (text, observed) = read_copy_reply(
+                            Some(7),
+                            None,
+                            probe,
+                            || Some(sequence.get()),
+                            || {
+                                reads.set(reads.get() + 1);
+                                if sequence.get() == 8 {
+                                    return Ok("selection".into());
+                                }
+                                assert_eq!(
+                                    polls, 10,
+                                    "opened an unchanged Windows clipboard too early"
+                                );
+                                if delayed {
+                                    sequence.set(8);
+                                }
+                                Ok("original".into())
+                            },
+                        )?;
+                        if !text.is_empty() {
+                            assert_eq!(observed, Some(8));
+                        }
+                        Ok(text)
+                    },
+                    || true,
+                )
+                .await;
+                assert_eq!(text, if eager || delayed { "selection" } else { "" });
+                assert_eq!((polls, reads.get()), (expected_polls, expected_reads));
+            }
+        });
     }
 
     #[test]
@@ -1692,18 +1820,15 @@ mod tests {
                     "old"
                 }
             };
-            let (formats, saved, plain) = stable_snapshot(
-                stamp,
-                || Ok(text().into()),
-                || {
+            let (formats, saved, plain) =
+                stable_snapshot(stamp, Some(|| Ok(text().into())), || {
                     let old = !copied.replace(true);
                     Ok(if old { "old formats" } else { "new formats" })
-                },
-            )
-            .unwrap();
+                })
+                .unwrap();
             assert_eq!(formats, "new formats");
             assert!(saved == stamp());
-            assert_eq!(&*plain, text());
+            assert_eq!(plain.as_deref(), Some(text()));
         }
     }
 
