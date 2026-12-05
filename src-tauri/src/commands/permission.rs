@@ -84,14 +84,10 @@ pub fn has_screen_recording_access() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
-/// Show the system screen recording prompt, which also lists TextGO in System Settings.
-///
-/// macOS shows the prompt only once; later calls return without asking.
+/// Open the same settings page from the OCR alert and the explicit permission request.
 #[cfg(target_os = "macos")]
-pub fn request_screen_recording_access() {
-    unsafe {
-        CGRequestScreenCaptureAccess();
-    }
+pub(super) fn open_screen_recording_settings() -> Result<(), AppError> {
+    open_privacy_settings("Privacy_ScreenCapture")
 }
 
 /// Check if the application may capture the screen for screenshot OCR.
@@ -115,8 +111,8 @@ pub fn open_screen_recording() -> Result<(), AppError> {
     #[cfg(target_os = "macos")]
     {
         // make sure TextGO is listed on the page, where the user turns access on
-        request_screen_recording_access();
-        open_privacy_settings("Privacy_ScreenCapture")
+        unsafe { CGRequestScreenCaptureAccess() };
+        open_screen_recording_settings()
     }
 
     #[cfg(not(target_os = "macos"))]

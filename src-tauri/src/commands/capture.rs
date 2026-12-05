@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_store::StoreExt;
+use tokio::sync::Semaphore;
 
 /// Label of the transparent overlay window used to select a screen region.
 pub const CAPTURE_WINDOW: &str = "capture";
@@ -37,6 +39,9 @@ static CAPTURE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 // a released selection is being cropped and pinned; the OCR shortcut waits for it
 static CAPTURE_PINNING: AtomicBool = AtomicBool::new(false);
+
+// A capture error and the screen recording alert share one native dialog at a time.
+static OCR_DIALOG: Semaphore = Semaphore::const_new(1);
 
 /// A screen region in the coordinate space used for window placement:
 /// logical points on macOS and physical pixels on Windows.
@@ -184,52 +189,63 @@ fn to_capture_region(
     }
 }
 
-/// Show a screenshot OCR failure in a native dialog.
-///
-/// The dialog has no parent window: the main window is usually hidden, and a sheet on a
-/// hidden window would never be seen.
-pub fn report_ocr_error(app: &AppHandle, message: impl Into<String>) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+/// Release the dialog slot even if the window event loop drops the callback.
+fn reserve_ocr_dialog(on_close: impl FnOnce(bool)) -> Option<impl FnOnce(bool)> {
+    let permit = OCR_DIALOG.try_acquire().ok()?;
+    Some(move |confirmed| {
+        on_close(confirmed);
+        drop(permit);
+    })
+}
 
-    let message = message.into();
-    error!("Screenshot OCR failed: {}", message);
+/// The main window is usually hidden, so the dialog must be visible without a parent.
+fn show_ocr_dialog(
+    app: &AppHandle,
+    message: String,
+    buttons: MessageDialogButtons,
+    on_close: impl FnOnce(bool) + Send + 'static,
+) {
+    let Some(on_close) = reserve_ocr_dialog(on_close) else {
+        return;
+    };
     let title = localized_message(app, "screenshot_ocr").unwrap_or_else(|| "TextGO".into());
     app.dialog()
         .message(message)
         .title(title)
         .kind(MessageDialogKind::Warning)
-        .show(|_| {});
+        .buttons(buttons)
+        .show(on_close);
+}
+
+/// Show a screenshot OCR failure in a native dialog.
+pub fn report_ocr_error(app: &AppHandle, message: impl Into<String>) {
+    let message = message.into();
+    error!("Screenshot OCR failed: {}", message);
+    show_ocr_dialog(app, message, MessageDialogButtons::Ok, |_| {});
 }
 
 /// Tell the user screenshot OCR needs screen recording, with a button to its settings page.
-///
-/// macOS shows its own permission prompt only the first time TextGO asks, so on later
-/// attempts this dialog is the way to the setting, like the Accessibility prompt.
 #[cfg(target_os = "macos")]
 fn report_screen_recording_required(app: &AppHandle) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-
     log::warn!("Screenshot OCR needs screen recording permission");
     let message = localized_message(app, "ocr_permission_required")
         .unwrap_or_else(|| "Screen recording permission is required for screenshot OCR.".into());
-    let title = localized_message(app, "screenshot_ocr").unwrap_or_else(|| "TextGO".into());
     let open = localized_message(app, "ocr_permission_open_settings")
         .unwrap_or_else(|| "Open System Settings".into());
     // the in-app buttons space out two Chinese characters ("取 消"); native alerts do not
     let cancel = localized_message(app, "cancel")
         .map(|label| label.replace(' ', ""))
         .unwrap_or_else(|| "Cancel".into());
-    app.dialog()
-        .message(message)
-        .title(title)
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(open, cancel))
-        .show(|open| {
-            // AppError logs a failure to open the page when it is created
+    show_ocr_dialog(
+        app,
+        message,
+        MessageDialogButtons::OkCancelCustom(open, cancel),
+        |open| {
             if open {
-                let _ = super::permission::open_screen_recording();
+                let _ = super::permission::open_screen_recording_settings();
             }
-        });
+        },
+    );
 }
 
 /// Start a region selection for an OCR shortcut, or cancel the one in progress.
@@ -253,11 +269,11 @@ pub fn start_capture(
         return Ok(());
     }
 
+    if OCR_DIALOG.available_permits() == 0 {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if !super::permission::has_screen_recording_access() {
-        // ask macOS to show its permission prompt (it does only once), and point the user to
-        // the setting; capture only works after access is granted and TextGO restarts
-        super::permission::request_screen_recording_access();
         report_screen_recording_required(app);
         return Ok(());
     }
@@ -1115,6 +1131,25 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_dialogs_are_exclusive_until_the_response_runs_or_is_dropped() {
+        let error = reserve_ocr_dialog(|_| {}).unwrap();
+        assert!(reserve_ocr_dialog(|_| {}).is_none());
+        error(true);
+
+        for response in [false, true] {
+            let mut received = None;
+            let permission_alert = reserve_ocr_dialog(|answer| received = Some(answer)).unwrap();
+            assert!(reserve_ocr_dialog(|_| {}).is_none());
+            permission_alert(response);
+            assert_eq!(received, Some(response));
+        }
+
+        let undispatched = reserve_ocr_dialog(|_| panic!("dialog was never shown")).unwrap();
+        drop(undispatched);
+        assert!(reserve_ocr_dialog(|_| {}).is_some());
+    }
 
     #[test]
     fn capture_region_maps_overlay_pixels_to_platform_coordinates() {
