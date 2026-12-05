@@ -3,13 +3,13 @@ mod macos;
 #[cfg(target_os = "macos")]
 mod macos_pasteboard;
 #[cfg(target_os = "macos")]
-pub(crate) use macos_pasteboard::AutomaticClipboardSnapshot;
+pub(crate) use macos_pasteboard::{write_clipboard_text_if, ClipboardSnapshot};
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 mod windows_clipboard;
 #[cfg(target_os = "windows")]
-pub(crate) use windows_clipboard::AutomaticClipboardSnapshot;
+pub(crate) use windows_clipboard::{write_clipboard_text_if, ClipboardSnapshot};
 
 #[cfg(target_os = "macos")]
 pub use macos::{
@@ -34,7 +34,7 @@ pub(crate) use macos::{
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
     automatic_website, clipboard_revision, copy_modifier_down, get_selection_window,
-    mouse_press_window, send_automatic_copy, PressedWindow,
+    mouse_press_window, send_automatic_copy, windows_terminal_focused, PressedWindow,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

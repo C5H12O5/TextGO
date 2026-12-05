@@ -14,7 +14,8 @@ use crate::{
 use enigo::{Direction, Key as EnigoKey, Keyboard, Mouse};
 use log::{debug, warn};
 use rdev::{Button, Event, EventType, Key};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
@@ -96,7 +97,7 @@ thread_local! {
     static IS_DRAGGING: Cell<bool> = const { Cell::new(false) };
     static IS_VALID_CURSOR: Cell<bool> = const { Cell::new(false) };
     static SHIFT_PRESSED: Cell<bool> = const { Cell::new(false) };
-    static COPY_MODIFIER_PRESSED: Cell<bool> = const { Cell::new(false) };
+    static COPY_MODIFIERS: RefCell<HashSet<Key>> = RefCell::default();
     // a press inside the pinned capture moves it or selects its recognized text
     static PRESS_IN_PIN: Cell<bool> = const { Cell::new(false) };
 }
@@ -218,18 +219,40 @@ fn detect_user_copy_operation(event: &Event) {
         return;
     }
 
-    match event.event_type {
-        EventType::KeyPress(key) => {
-            update_copy_modifier_state(key, true);
-
-            if COPY_MODIFIER_PRESSED.get() && is_manual_copy_key(key, cfg!(target_os = "windows")) {
-                handle_manual_copy();
+    let (key, pressed) = match event.event_type {
+        EventType::KeyPress(key) => (key, true),
+        EventType::KeyRelease(key) => (key, false),
+        _ => return,
+    };
+    if matches!(
+        key,
+        Key::ShiftLeft
+            | Key::ShiftRight
+            | Key::ControlLeft
+            | Key::ControlRight
+            | Key::Alt
+            | Key::AltGr
+            | Key::MetaLeft
+            | Key::MetaRight
+            | Key::Function
+    ) {
+        COPY_MODIFIERS.with_borrow_mut(|held| {
+            if pressed {
+                held.insert(key);
+            } else {
+                held.remove(&key);
             }
+        });
+    } else if pressed && is_manual_copy_key(key, cfg!(target_os = "windows")) {
+        let copy = copy_modifiers_match(|| false);
+        #[cfg(target_os = "windows")]
+        let copy = copy
+            || COPY_MODIFIERS.with_borrow(|held| {
+                terminal_copy_chord(key, held, platform::windows_terminal_focused)
+            });
+        if copy {
+            handle_manual_copy();
         }
-        EventType::KeyRelease(key) => {
-            update_copy_modifier_state(key, false);
-        }
-        _ => (),
     }
 }
 
@@ -238,17 +261,45 @@ fn is_manual_copy_key(key: Key, windows: bool) -> bool {
     key == Key::KeyC || (windows && key == Key::Insert)
 }
 
-/// Update platform copy modifier state (Ctrl on Windows, Command on macOS).
-fn update_copy_modifier_state(key: Key, pressed: bool) {
-    #[cfg(target_os = "windows")]
-    if matches!(key, Key::ControlLeft | Key::ControlRight) {
-        COPY_MODIFIER_PRESSED.set(pressed);
+// Windows Terminal also binds Ctrl+Shift+C to Copy. In a browser the same
+// chord can open the element inspector without writing to the clipboard.
+#[cfg(any(target_os = "windows", test))]
+fn terminal_copy_chord(
+    key: Key,
+    held: &HashSet<Key>,
+    terminal_focused: impl FnOnce() -> bool,
+) -> bool {
+    if key != Key::KeyC {
+        return false;
     }
+    let mut control = false;
+    let mut shift = false;
+    for modifier in held {
+        match modifier {
+            Key::ControlLeft | Key::ControlRight => control = true,
+            Key::ShiftLeft | Key::ShiftRight => shift = true,
+            _ => return false,
+        }
+    }
+    control && shift && terminal_focused()
+}
 
-    #[cfg(target_os = "macos")]
-    if matches!(key, Key::MetaLeft | Key::MetaRight) {
-        COPY_MODIFIER_PRESSED.set(pressed);
-    }
+fn copy_modifiers_match(system_copy_modifier: impl FnOnce() -> bool) -> bool {
+    COPY_MODIFIERS.with_borrow(|held| {
+        if held.is_empty() {
+            return system_copy_modifier();
+        }
+        held.iter().all(|key| {
+            #[cfg(target_os = "windows")]
+            {
+                matches!(key, Key::ControlLeft | Key::ControlRight)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                matches!(key, Key::MetaLeft | Key::MetaRight)
+            }
+        })
+    })
 }
 
 /// Handle mouse press event (detect drag start).
@@ -723,11 +774,11 @@ fn close_native_menu(key: Key, platform_code: u32) -> Result<bool, AppError> {
 
     #[cfg(target_os = "windows")]
     let copy_shortcut = (matches!(key, Key::KeyC) || platform_code == WINDOWS_KEY_C)
-        && (COPY_MODIFIER_PRESSED.get() || windows_control_key_pressed());
+        && copy_modifiers_match(windows_control_key_pressed);
 
     #[cfg(target_os = "macos")]
     let copy_shortcut = (matches!(key, Key::KeyC) || platform_code == MACOS_KEY_C)
-        && (COPY_MODIFIER_PRESSED.get() || macos_command_key_pressed());
+        && copy_modifiers_match(macos_command_key_pressed);
 
     if TOOLBAR_MENU_OPEN.swap(false, Ordering::Relaxed) {
         tauri::async_runtime::spawn(async move {
@@ -1251,6 +1302,54 @@ mod tests {
     }
 
     #[test]
+    fn manual_copy_requires_only_the_platform_copy_modifier() {
+        let _test = lock_shared_state();
+        let _suspended = ShortcutHandlerGuard::suspend();
+        #[cfg(target_os = "macos")]
+        let (left, right, other) = (Key::MetaLeft, Key::MetaRight, Key::ControlLeft);
+        #[cfg(target_os = "windows")]
+        let (left, right, other) = (Key::ControlLeft, Key::ControlRight, Key::MetaLeft);
+        let key = |event_type| {
+            handle_mouse_event(Event {
+                time: SystemTime::now(),
+                unicode: None,
+                event_type,
+                platform_code: 0,
+                position_code: 0,
+                usb_hid: 0,
+                extra_data: 0,
+            })
+        };
+        COPY_MODIFIERS.with_borrow_mut(HashSet::clear);
+        let before = CopyEpoch::current();
+        key(EventType::KeyPress(left));
+        key(EventType::KeyPress(right));
+        key(EventType::KeyRelease(left));
+        for extra in [Key::Alt, Key::AltGr, other, Key::Function] {
+            key(EventType::KeyPress(extra));
+            key(EventType::KeyPress(Key::KeyC));
+            key(EventType::KeyRelease(Key::KeyC));
+            key(EventType::KeyRelease(extra));
+            assert_eq!(CopyEpoch::current(), before);
+        }
+        key(EventType::KeyPress(Key::KeyC));
+        key(EventType::KeyRelease(Key::KeyC));
+        key(EventType::KeyRelease(right));
+        assert_ne!(CopyEpoch::current(), before);
+        assert!(!copy_modifiers_match(|| false));
+    }
+
+    #[test]
+    fn shift_copy_is_specific_to_windows_terminal() {
+        let mut held = HashSet::from([Key::ControlRight, Key::ShiftLeft]);
+        assert!(terminal_copy_chord(Key::KeyC, &held, || true));
+        assert!(!terminal_copy_chord(Key::KeyC, &held, || false));
+        assert!(!terminal_copy_chord(Key::Insert, &held, || unreachable!()));
+        held.insert(Key::Alt);
+        assert!(!terminal_copy_chord(Key::KeyC, &held, || unreachable!()));
+    }
+
+    #[test]
     fn copy_detection_distinguishes_simulated_and_user_input() {
         let _test = lock_shared_state();
         #[cfg(target_os = "macos")]
@@ -1273,7 +1372,7 @@ mod tests {
             assert!(!COPY_ON_SELECT.load(Ordering::Relaxed));
             let _suspended = suspended.then(ShortcutHandlerGuard::suspend);
             SHORTCUT_PAUSED.store(paused, Ordering::Relaxed);
-            COPY_MODIFIER_PRESSED.set(false);
+            COPY_MODIFIERS.with_borrow_mut(HashSet::clear);
             let pending_copy = CopyEpoch::current();
             for event_type in [
                 EventType::KeyPress(modifier),

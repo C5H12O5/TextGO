@@ -142,12 +142,21 @@ pub(crate) fn copy_modifier_down() -> bool {
         .any(|&key| unsafe { GetAsyncKeyState(key) < 0 })
 }
 
-fn is_terminal_window(source: super::SelectionWindow) -> bool {
+fn window_class(source: super::SelectionWindow) -> String {
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
     let mut class = [0u16; 128];
     let size = unsafe { GetClassNameW(HWND(source.window as *mut _), &mut class) };
+    String::from_utf16_lossy(&class[..size as usize])
+}
+
+pub(crate) fn windows_terminal_focused() -> bool {
+    get_selection_window()
+        .is_some_and(|window| window_class(window) == "CASCADIA_HOSTING_WINDOW_CLASS")
+}
+
+fn is_terminal_window(source: super::SelectionWindow) -> bool {
     matches!(
-        String::from_utf16_lossy(&class[..size as usize]).as_str(),
+        window_class(source).as_str(),
         "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "VirtualConsoleClass" | "mintty"
     )
 }

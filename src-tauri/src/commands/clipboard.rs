@@ -4,7 +4,7 @@ use crate::{CLIPBOARD, COPY_ON_SELECT};
 use clipboard_rs::{Clipboard, ClipboardContext, ContentFormat};
 use serde::Serialize;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -21,9 +21,8 @@ struct CopyState {
 struct RecentSelection {
     text: String,
     cached_at: Instant,
-    /// Board revision after the restore. A later revision means the restore is no
-    /// longer on the board, so the selection must not be written over it. `None`
-    /// when the platform does not report one.
+    /// Ownership acquired by our restore. Pending or unverified writes cannot
+    /// authorize a delayed copy.
     revision: Option<u64>,
 }
 
@@ -242,11 +241,8 @@ impl CopyState {
             .recent_selection
             .as_ref()
             .filter(|recent| recent.cached_at == cached_at)?;
-        (guard.matches(self)
-            && recent
-                .revision
-                .is_none_or(|revision| current == Some(revision)))
-        .then_some(recent.text.as_str())
+        (guard.matches(self) && recent.revision.is_some() && recent.revision == current)
+            .then_some(recent.text.as_str())
     }
 }
 
@@ -274,8 +270,10 @@ pub(crate) fn handle_manual_copy() {
                     return Ok(());
                 };
                 let clipboard = clipboard.as_ref()?;
-                if clipboard.get_text().unwrap_or_default().trim() != text.trim() {
-                    clipboard.set_text(text)?;
+                if clipboard.get_text().ok().as_deref() != Some(text.as_str()) {
+                    platform::write_clipboard_text_if(&text, || {
+                        guard.is_current() && platform::clipboard_revision() == revision
+                    })?;
                 }
                 Ok(())
             });
@@ -291,15 +289,6 @@ pub(super) fn manual_copy_version() -> u64 {
         .manual_copy_version
 }
 
-// all supported clipboard content formats
-const ALL_FORMATS: [ContentFormat; 5] = [
-    ContentFormat::Text,
-    ContentFormat::Rtf,
-    ContentFormat::Html,
-    ContentFormat::Image,
-    ContentFormat::Files,
-];
-
 /// Get clipboard text content.
 #[tauri::command]
 pub fn get_clipboard_text() -> Result<String, AppError> {
@@ -313,17 +302,7 @@ pub fn get_clipboard_text() -> Result<String, AppError> {
 #[tauri::command]
 pub async fn set_clipboard_text(text: String) -> Result<(), AppError> {
     let _transaction = CLIPBOARD_TRANSACTION.lock().await;
-    write_paste_text(text).map(|_| ())
-}
-
-// enter_text already owns the transaction through the target application's paste.
-// Returns the board's revision with the text on it, when the platform reports one.
-pub(super) fn write_paste_text(text: String) -> Result<Option<u64>, AppError> {
-    run(|| {
-        let clipboard = CLIPBOARD.lock()?;
-        clipboard.as_ref()?.set_text(text)?;
-        Ok(platform::clipboard_revision())
-    })
+    run(move || Ok(CLIPBOARD.lock()?.as_ref()?.set_text(text)?))
 }
 
 /// Set clipboard image content from PNG bytes sent as the raw request body.
@@ -385,7 +364,7 @@ struct SystemBoard;
 
 impl AutomaticBoard for SystemBoard {
     type Board = ClipboardContext;
-    type Snapshot = platform::AutomaticClipboardSnapshot;
+    type Snapshot = platform::ClipboardSnapshot;
 
     fn run<T: Send + 'static>(
         &self,
@@ -407,7 +386,7 @@ impl AutomaticBoard for SystemBoard {
     }
 
     fn snapshot(&self) -> Option<Self::Snapshot> {
-        platform::AutomaticClipboardSnapshot::capture()
+        platform::ClipboardSnapshot::capture()
     }
 
     fn observe(clipboard: &ClipboardContext, expired: bool) -> Result<Observed, AppError> {
@@ -425,7 +404,9 @@ impl AutomaticBoard for SystemBoard {
     }
 
     fn restore(snapshot: Self::Snapshot, revision: u64) -> Result<(), AppError> {
-        snapshot.restore(revision)
+        snapshot
+            .restore_if(|| platform::clipboard_revision() == Some(revision))
+            .map(|_| ())
     }
 
     fn source_allowed(&self, guard: CopyGuard) -> bool {
@@ -760,75 +741,113 @@ fn chromium_line_copy(mut data: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-/// Backup clipboard contents, execute operation, then restore clipboard contents.
-/// The operation returns the revision of the board holding the text it pasted.
-pub(super) async fn with_paste_clipboard<F, Fut>(keep: bool, operation: F) -> Result<(), AppError>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Option<u64>, AppError>>,
-{
-    if keep {
-        let _transaction = CLIPBOARD_TRANSACTION.lock().await;
-        return operation().await.map(|_| ());
+/// The selection and paste paths both need the formats, text and revision from
+/// the same board. A delayed format or a manual copy can change it during capture.
+fn stable_snapshot<T>(
+    stamp: impl Fn() -> ReadStart,
+    read_text: impl Fn() -> Result<String, AppError>,
+    capture: impl Fn() -> Result<T, AppError>,
+) -> Result<(T, ReadStart, Arc<str>), AppError> {
+    for _ in 0..3 {
+        let before = stamp();
+        let text = read_text()?;
+        let snapshot = capture();
+        if stamp() == before && read_text()? == text && stamp() == before {
+            return Ok((snapshot?, before, text.into()));
+        }
     }
-    // The input listener records manual copies during the paste, so the copy state
-    // is only locked briefly, never across clipboard reads and writes.
-    clipboard_transaction(
-        || {
-            run(|| {
-                let clipboard = CLIPBOARD.lock()?;
-                let manual = manual_copy_version();
-                Ok(Some((manual, clipboard.as_ref()?.get(&ALL_FORMATS)?)))
-            })
+    Err("Clipboard kept changing during backup".into())
+}
+
+fn backup(
+    clipboard: &ClipboardContext,
+) -> Result<(platform::ClipboardSnapshot, ReadStart, Arc<str>), AppError> {
+    stable_snapshot(
+        ReadStart::sample,
+        || match clipboard.get_text() {
+            Ok(text) => Ok(text),
+            Err(error) if clipboard.has(ContentFormat::Text) => Err(error.into()),
+            Err(_) => Ok(String::new()),
         },
-        |_| operation(),
-        |(manual, contents), result| {
-            let Ok(pasted) = *result else {
-                return Ok(());
-            };
-            run(move || {
-                let clipboard = CLIPBOARD.lock()?;
-                if paste_restores_backup(
-                    manual_copy_version() != manual,
-                    pasted,
-                    platform::clipboard_revision(),
-                ) {
-                    restore_clipboard(clipboard.as_ref()?, contents)?;
-                }
-                Ok(())
-            })
-        },
+        platform::ClipboardSnapshot::capture_available,
     )
-    .await
-    .map(|_| ())
 }
 
-/// Whether a finished paste puts its backup back on the board. A copy the user made
-/// during the paste keeps the board only once it has replaced the pasted text. A copy
-/// that wrote nothing, or has yet to write, must not leave the pasted text behind.
+/// Capture the paste anchor while holding the transaction, then publish the
+/// temporary text and restore only while that write still owns the board.
+pub(super) async fn with_paste_clipboard<A, F, Fut>(
+    text: String,
+    keep: bool,
+    anchor: impl FnOnce() -> A,
+    paste: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(A, Option<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), AppError>>,
+{
+    let _transaction = CLIPBOARD_TRANSACTION.lock().await;
+    let anchor = anchor();
+    let (saved, pasted) = run(move || {
+        if keep {
+            return Ok((None, platform::write_clipboard_text_if(&text, || true)?));
+        }
+        let clipboard = CLIPBOARD.lock()?;
+        let clipboard = clipboard.as_ref()?;
+        let (snapshot, stamp, old_text) = backup(clipboard)?;
+        let mut allowed = false;
+        let pasted = platform::write_clipboard_text_if(&text, || {
+            allowed = same_owner_text(clipboard, &old_text) && stamp == ReadStart::sample();
+            allowed
+        })?;
+        if !allowed {
+            return Err("Clipboard changed before paste".into());
+        }
+        Ok((Some((snapshot, stamp.manual, text)), pasted))
+    })?;
+    let result = paste(anchor, pasted).await;
+    if let Some((snapshot, manual, temporary_text)) = saved {
+        run(move || {
+            let clipboard = CLIPBOARD.lock()?;
+            let clipboard = clipboard.as_ref()?;
+            snapshot.restore_if(|| {
+                same_owner_text(clipboard, &temporary_text)
+                    && paste_restores_backup(
+                        manual_copy_version() != manual,
+                        pasted,
+                        platform::clipboard_revision(),
+                    )
+            })?;
+            Ok(())
+        })?;
+    }
+    result
+}
+
 fn paste_restores_backup(manual_copy: bool, pasted: Option<u64>, current: Option<u64>) -> bool {
-    !manual_copy || pasted.is_some_and(|pasted| current == Some(pasted))
+    pasted == current && (pasted.is_some() || !manual_copy)
 }
 
-/// Manual copies and the board revision when a selection read began.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReadStart {
     manual: u64,
     revision: Option<u64>,
 }
 
 impl ReadStart {
+    fn sample() -> Self {
+        Self {
+            revision: platform::clipboard_revision(),
+            manual: manual_copy_version(),
+        }
+    }
+
     pub(super) fn now() -> Self {
+        // Count keys immediately, including while waiting for the macOS main thread.
         let manual = manual_copy_version();
-        // An unknown revision only makes copies count from the backup, as before.
         let revision = run(|| Ok(platform::clipboard_revision())).unwrap_or(None);
         Self { manual, revision }
     }
 
-    /// Manual copies counted against a backup with `baseline`. A copy of the selection
-    /// may be seen before the backup but land after it, so copies count from the read's
-    /// start. Once the board has changed before the backup, the backup already holds
-    /// that write, and only copies after the backup count.
     fn manual_copies_since(self, baseline: Option<u64>, at_backup: u64) -> u64 {
         if baseline.is_some() && baseline == self.revision {
             self.manual
@@ -838,173 +857,165 @@ impl ReadStart {
     }
 }
 
-/// A fallback read leaves the board's formats in place while the target copies, as an
-/// automatic copy does, and a new revision marks the reply. Afterwards the read restores
-/// the formats it saved, except when nothing was written, or when the user copied
-/// during the read and the board holds that newer write.
-///
-/// The operation receives the revision of the saved board. Without one from the
-/// platform, the board is cleared instead and any text on it is the reply.
-pub(super) async fn with_read_backup<F, Fut>(
+// Win32 guards the sequence number with OpenClipboard. AppKit owners can also
+// change text in place without incrementing changeCount.
+fn same_owner_text(_clipboard: &ClipboardContext, _expected: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match _clipboard.get_text() {
+            Ok(text) => text == _expected,
+            Err(_) => _expected.is_empty() && !_clipboard.has(ContentFormat::Text),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+}
+
+pub(super) async fn read_clipboard_selection(
     guard: CopyGuard,
     start: ReadStart,
-    operation: F,
-) -> Result<String, AppError>
-where
-    F: FnOnce(Option<u64>) -> Fut,
-    Fut: std::future::Future<Output = Result<String, AppError>>,
-{
-    clipboard_transaction(
-        || {
-            run(move || {
-                let clipboard = CLIPBOARD.lock()?;
-                let clipboard = clipboard.as_ref()?;
-                let contents = clipboard.get(&ALL_FORMATS)?;
-                let baseline = platform::clipboard_revision();
-                let manual = start.manual_copies_since(baseline, manual_copy_version());
-                if baseline.is_none() {
-                    clipboard.clear()?;
-                }
-                Ok(Some((baseline, manual, contents)))
-            })
-        },
-        |&(baseline, ..)| operation(baseline),
-        move |(baseline, manual, contents), result| {
-            let Ok(text) = result else {
-                return Ok(());
-            };
-            let text = text.clone();
-            run(move || {
-                let clipboard = CLIPBOARD.lock()?;
-                let clipboard = clipboard.as_ref()?;
-                let written = match baseline {
-                    Some(baseline) => platform::clipboard_revision() != Some(baseline),
-                    None => {
-                        !text.is_empty()
-                            || clipboard
-                                .available_formats()
-                                .map_or(true, |formats| !formats.is_empty())
-                    }
+    timeout_ms: u64,
+    send: impl FnOnce(),
+) -> Result<String, AppError> {
+    clipboard_transaction(async move {
+        let (snapshot, baseline, old_text) = run(|| {
+            let clipboard = CLIPBOARD.lock()?;
+            let clipboard = clipboard.as_ref()?;
+            let (snapshot, baseline, old_text) = backup(clipboard)?;
+            if baseline.revision.is_none() {
+                clipboard.clear()?;
+            }
+            Ok((snapshot, baseline, old_text))
+        })?;
+        let manual = start.manual_copies_since(baseline.revision, baseline.manual);
+        send();
+        let mut observed = None;
+        let text = super::selection::wait_for_copied_text(
+            timeout_ms,
+            |probe_unchanged| {
+                let (text, revision) =
+                    get_copied_text(baseline.revision, old_text.clone(), probe_unchanged)?;
+                observed = revision;
+                Ok(text)
+            },
+            || guard.can_read(),
+        )
+        .await;
+        run(move || {
+            let clipboard = CLIPBOARD.lock()?;
+            let clipboard = clipboard.as_ref()?;
+            let current = platform::clipboard_revision();
+            let kept_board = baseline.revision.is_some();
+            let written = !text.is_empty()
+                || if kept_board {
+                    current.is_some_and(|r| Some(r) != baseline.revision)
+                        || !same_owner_text(clipboard, &old_text)
+                } else {
+                    clipboard
+                        .available_formats()
+                        .map_or(true, |formats| !formats.is_empty())
                 };
-                finish_read(
-                    &COPY_STATE,
-                    guard,
-                    manual,
-                    baseline.is_some(),
-                    written,
-                    text,
-                    || {
-                        let restored = restore_clipboard(clipboard, contents);
-                        (restored, platform::clipboard_revision())
-                    },
-                )
-            })
-        },
-    )
+            let expected = if text.is_empty() { current } else { observed };
+            finish_read(
+                &COPY_STATE,
+                guard,
+                manual,
+                kept_board,
+                written,
+                &text,
+                || {
+                    // Check again after the native backup has prepared its data for writing.
+                    snapshot.restore_if(|| {
+                        (text.is_empty() || same_owner_text(clipboard, &text))
+                            && restores_backup(kept_board, written, manual_copy_version() != manual)
+                            && expected == platform::clipboard_revision()
+                    })
+                },
+            )?;
+            Ok(text)
+        })
+    })
     .await
 }
 
-/// Restore a finished read's backup when `restores_backup` says so, and remember its
-/// selection for a copy the listener sees only after the restore. The listener records
-/// manual copies during the read, so the copy state is locked only to decide, never
-/// across the restore. `restore` returns the board revision it left.
+fn get_copied_text(
+    baseline: Option<u64>,
+    old_text: Arc<str>,
+    probe_unchanged: bool,
+) -> Result<(String, Option<u64>), AppError> {
+    run(move || {
+        let before = platform::clipboard_revision();
+        if !probe_unchanged && baseline.is_some() && before == baseline {
+            return Ok((String::new(), None));
+        }
+        let text = CLIPBOARD.lock()?.as_ref()?.get_text().unwrap_or_default();
+        let revision = platform::clipboard_revision();
+        if before == revision && reply_written(baseline, revision, &old_text, &text) {
+            Ok((text, revision))
+        } else {
+            Ok((String::new(), None))
+        }
+    })
+}
+
 fn finish_read(
     state: &Mutex<CopyState>,
     guard: CopyGuard,
     manual: u64,
     kept_board: bool,
     written: bool,
-    text: String,
-    restore: impl FnOnce() -> (Result<(), AppError>, Option<u64>),
+    text: &str,
+    restore: impl FnOnce() -> Result<Option<u64>, AppError>,
 ) -> Result<(), AppError> {
     let cached_at = Instant::now();
     {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        let copied = !state.manual_copy_unchanged(manual);
-        if !restores_backup(kept_board, written, copied) {
+        if !restores_backup(kept_board, written, !state.manual_copy_unchanged(manual)) {
             return Ok(());
         }
         if !text.is_empty() && guard.matches(&state) {
             state.recent_selection = Some(RecentSelection {
-                text,
+                text: text.to_owned(),
                 cached_at,
                 revision: None,
             });
         }
     }
-    let (restored, revision) = restore();
+    let restored = restore();
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    // A failed restore left the reply on the board, which needs no compensation.
     if let Some(mut recent) = state
         .recent_selection
         .take_if(|recent| recent.cached_at == cached_at)
     {
-        if restored.is_ok() {
-            recent.revision = revision;
+        if let Ok(Some(revision)) = restored {
+            recent.revision = Some(revision);
             state.recent_selection = Some(recent);
         }
     }
-    restored
+    restored.map(|_| ())
 }
 
-/// Text the target copied for a fallback read: only text written after `baseline`, or
-/// any text on a board cleared for the read.
-pub(super) fn get_copied_text(baseline: Option<u64>) -> Result<String, AppError> {
-    run(move || {
-        if !reply_written(baseline, platform::clipboard_revision()) {
-            return Ok(String::new());
-        }
-        Ok(CLIPBOARD.lock()?.as_ref()?.get_text().unwrap_or_default())
-    })
+fn reply_written(baseline: Option<u64>, current: Option<u64>, original: &str, text: &str) -> bool {
+    baseline.is_none() || current.is_some_and(|r| Some(r) != baseline) || text != original
 }
 
-fn reply_written(baseline: Option<u64>, current: Option<u64>) -> bool {
-    baseline.is_none_or(|baseline| current.is_some_and(|current| current != baseline))
-}
-
-/// Whether a finished fallback read puts its backup back on the board.
 fn restores_backup(kept_board: bool, written: bool, manual_copy: bool) -> bool {
     if written {
-        // A copy the user made after the read began is the board they want.
         !manual_copy
     } else {
-        // An untouched board still holds every original format. A cleared one is empty.
         !kept_board
     }
-}
-
-fn restore_clipboard(
-    clipboard: &ClipboardContext,
-    contents: Vec<clipboard_rs::ClipboardContent>,
-) -> Result<(), AppError> {
-    if contents.is_empty() {
-        clipboard.clear()?;
-    } else {
-        clipboard.set(contents)?;
-    }
-    Ok(())
 }
 
 static CLIPBOARD_TRANSACTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Hold the transaction across the target application's asynchronous copy or paste.
 /// Native clipboard access still runs on the platform thread in each callback.
-async fn clipboard_transaction<
-    B,
-    T: Default,
-    Fut: std::future::Future<Output = Result<T, AppError>>,
->(
-    backup: impl FnOnce() -> Result<Option<B>, AppError>,
-    operation: impl FnOnce(&B) -> Fut,
-    finish: impl FnOnce(B, &Result<T, AppError>) -> Result<(), AppError>,
-) -> Result<T, AppError> {
+async fn clipboard_transaction<T>(operation: impl std::future::Future<Output = T>) -> T {
     let _transaction = CLIPBOARD_TRANSACTION.lock().await;
-    let Some(contents) = backup()? else {
-        return Ok(T::default());
-    };
-    let result = operation(&contents).await;
-    finish(contents, &result)?;
-    result
+    operation.await
 }
 
 fn with_copy_state<T: Send + 'static>(
@@ -1315,18 +1326,11 @@ mod tests {
             let original = vec!["plain", "<b>rich</b>"];
             let clipboard = RefCell::new(original.clone());
             let (release, wait) = tokio::sync::oneshot::channel();
-            let mut first = std::pin::pin!(clipboard_transaction(
-                || Ok(Some(clipboard.borrow().clone())),
-                |_| async {
-                    clipboard.replace(vec!["temporary paste"]);
-                    wait.await.unwrap();
-                    Ok(())
-                },
-                |backup, _| {
-                    clipboard.replace(backup);
-                    Ok(())
-                },
-            ));
+            let mut first = std::pin::pin!(clipboard_transaction(async {
+                let backup = clipboard.replace(vec!["temporary paste"]);
+                wait.await.unwrap();
+                clipboard.replace(backup);
+            }));
             // Start the second transaction while the target still needs the paste.
             poll_fn(|cx| {
                 assert!(first.as_mut().poll(cx).is_pending());
@@ -1337,17 +1341,10 @@ mod tests {
                 }
             })
             .await;
-            let mut second = std::pin::pin!(clipboard_transaction(
-                || Ok(Some(clipboard.replace(vec![]))),
-                |_| async {
-                    clipboard.replace(vec!["second selection"]);
-                    Ok(())
-                },
-                |backup, _| {
-                    clipboard.replace(backup);
-                    Ok(())
-                },
-            ));
+            let mut second = std::pin::pin!(clipboard_transaction(async {
+                let backup = clipboard.replace(vec!["second selection"]);
+                clipboard.replace(backup);
+            }));
             poll_fn(|cx| {
                 assert!(second.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
@@ -1355,8 +1352,8 @@ mod tests {
             .await;
             assert_eq!(*clipboard.borrow(), ["temporary paste"]);
             release.send(()).unwrap();
-            first.await.unwrap();
-            second.await.unwrap();
+            first.await;
+            second.await;
             assert_eq!(*clipboard.borrow(), original);
         });
     }
@@ -1535,7 +1532,7 @@ mod tests {
                 state.manual_copy(enabled, Instant::now());
                 let text = wait_for_copied_text(
                     100,
-                    || Ok("keyboard selection".into()),
+                    |_| Ok("keyboard selection".into()),
                     || guard.matches(&state),
                 )
                 .await;
@@ -1619,27 +1616,25 @@ mod tests {
         // A copy observed before a newer read finished belongs to an older restore.
         let later = now + Duration::from_millis(1);
         assert_eq!(state.overwritten_selection(guard, later, Some(4)), None);
-        // Without platform revisions, the former text comparison still applies.
+        // Without proof of our own write there is nothing safe to compensate.
         let state = restored_selection("word", now, None);
-        assert_eq!(
-            state.overwritten_selection(guard, now, Some(9)),
-            Some("word")
-        );
+        assert_eq!(state.overwritten_selection(guard, now, Some(9)), None);
     }
 
     #[test]
-    fn fallback_reply_needs_a_new_revision_unless_the_board_was_cleared() {
+    fn fallback_accepts_new_revisions_and_in_place_text_but_ignores_the_original() {
         assert!(
-            !reply_written(Some(3), Some(3)),
+            !reply_written(Some(3), Some(3), "old", "old"),
             "the backed-up board itself"
         );
         assert!(
-            !reply_written(Some(3), None),
+            !reply_written(Some(3), None, "old", "old"),
             "an unknown revision is not a reply"
         );
-        assert!(reply_written(Some(3), Some(4)));
+        assert!(reply_written(Some(3), Some(4), "old", "old"));
+        assert!(reply_written(Some(3), Some(3), "old", "selected"));
         assert!(
-            reply_written(None, None),
+            reply_written(None, None, "", "selected"),
             "only the reply can add text to a cleared board"
         );
     }
@@ -1679,11 +1674,69 @@ mod tests {
     }
 
     #[test]
+    fn a_write_during_backup_retries_the_text_formats_and_revision_together() {
+        for (changed_revision, changed_manual, changed_text) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let copied = Cell::new(false);
+            let stamp = || ReadStart {
+                revision: Some(u64::from(copied.get() && changed_revision)),
+                manual: u64::from(copied.get() && changed_manual),
+            };
+            let text = || {
+                if copied.get() && changed_text {
+                    "new"
+                } else {
+                    "old"
+                }
+            };
+            let (formats, saved, plain) = stable_snapshot(
+                stamp,
+                || Ok(text().into()),
+                || {
+                    let old = !copied.replace(true);
+                    Ok(if old { "old formats" } else { "new formats" })
+                },
+            )
+            .unwrap();
+            assert_eq!(formats, "new formats");
+            assert!(saved == stamp());
+            assert_eq!(&*plain, text());
+        }
+    }
+
+    #[test]
+    fn a_copy_landing_during_restore_does_not_authorize_compensation() {
+        let state = Mutex::new(CopyState::default());
+        let guard = CopyGuard::Ordinary(0);
+        let current = Cell::new(2);
+        let mut pending = None;
+        finish_read(&state, guard, 0, true, true, "short", || {
+            current.set(3); // The restore took ownership.
+            let owned = current.get();
+            pending = state.lock().unwrap().manual_copy(false, Instant::now());
+            current.set(4); // The target finished copying the extended selection.
+            Ok(Some(owned))
+        })
+        .unwrap();
+        let (pending, at) = pending.unwrap();
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .overwritten_selection(pending, at, Some(current.get())),
+            None
+        );
+    }
+
+    #[test]
     fn a_finished_read_records_its_restore_for_compensation() {
         let finish = |state: &Mutex<CopyState>, manual, written, text: &str, restore| {
             let guard = CopyGuard::Ordinary(0);
             let restored = Cell::new(false);
-            let result = finish_read(state, guard, manual, true, written, text.into(), || {
+            let result = finish_read(state, guard, manual, true, written, text, || {
                 restored.set(true);
                 restore
             });
@@ -1698,16 +1751,13 @@ mod tests {
         };
 
         let state = Mutex::new(CopyState::default());
-        assert_eq!(
-            finish(&state, 0, true, "word", (Ok(()), Some(5))),
-            (true, true)
-        );
+        assert_eq!(finish(&state, 0, true, "word", Ok(Some(5))), (true, true));
         assert_eq!(recent(&state), Some(("word".into(), Some(5))));
 
         // A failed restore left the reply on the board.
         let state = Mutex::new(CopyState::default());
         assert_eq!(
-            finish(&state, 0, true, "word", (Err("busy".into()), Some(5))),
+            finish(&state, 0, true, "word", Err("busy".into())),
             (false, true)
         );
         assert_eq!(recent(&state), None);
@@ -1717,37 +1767,28 @@ mod tests {
             manual_copy_version: 1,
             ..CopyState::default()
         });
-        assert_eq!(
-            finish(&state, 0, true, "word", (Ok(()), Some(5))),
-            (true, false)
-        );
+        assert_eq!(finish(&state, 0, true, "word", Ok(Some(5))), (true, false));
         assert_eq!(recent(&state), None);
 
         // Nothing written: the kept board is left alone.
         let state = Mutex::new(CopyState::default());
-        assert_eq!(
-            finish(&state, 0, false, "", (Ok(()), Some(5))),
-            (true, false)
-        );
+        assert_eq!(finish(&state, 0, false, "", Ok(Some(5))), (true, false));
 
         // A preference change during the read still restores but caches nothing.
         let state = Mutex::new(CopyState {
             setting_version: 1,
             ..CopyState::default()
         });
-        assert_eq!(
-            finish(&state, 0, true, "word", (Ok(()), Some(5))),
-            (true, true)
-        );
+        assert_eq!(finish(&state, 0, true, "word", Ok(Some(5))), (true, true));
         assert_eq!(recent(&state), None);
     }
 
     #[test]
     fn paste_restore_yields_only_to_a_copy_that_replaced_the_pasted_text() {
-        for current in [Some(7), Some(8), None] {
-            assert!(paste_restores_backup(false, Some(7), current));
-            assert!(paste_restores_backup(false, None, current));
-        }
+        assert!(paste_restores_backup(false, Some(7), Some(7)));
+        assert!(paste_restores_backup(false, None, None));
+        assert!(!paste_restores_backup(false, Some(7), Some(8)));
+        assert!(!paste_restores_backup(false, None, Some(8)));
         // The user's copy wrote nothing, or has not written yet: the board still holds
         // only the pasted text.
         assert!(paste_restores_backup(true, Some(7), Some(7)));

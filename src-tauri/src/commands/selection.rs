@@ -1,5 +1,5 @@
 use crate::commands::clipboard::{
-    capture_automatic_clipboard, get_copied_text, with_read_backup, CopyGuard, ReadStart,
+    capture_automatic_clipboard, read_clipboard_selection, CopyGuard, ReadStart,
 };
 use crate::commands::keyboard::send_copy_keys;
 use crate::commands::shortcut::ShortcutHandlerGuard;
@@ -126,53 +126,45 @@ async fn get_selection_fallback(
     }
 
     let start = start.unwrap_or_else(ReadStart::now);
-    with_read_backup(guard, start, |baseline| async move {
+    let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
+    let selected_text = read_clipboard_selection(guard, start, max_wait_ms, || {
         let _ = app.run_on_main_thread(move || {
             let _ = send_copy_keys(Some(false), Some(!mouse));
         });
-        let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
-        let selected_text = wait_for_copied_text(
-            max_wait_ms,
-            || get_copied_text(baseline),
-            || guard.can_read(),
-        )
-        .await;
-
-        if selected_text.is_empty() {
-            warn!(
-                "Clipboard did not change within {} ms, possibly no text selected",
-                max_wait_ms
-            );
-        } else {
-            // adjust max wait time for next time
-            MAX_WAIT_TIME
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    if current > 200 {
-                        Some((current - 100).max(200))
-                    } else {
-                        Some(current)
-                    }
-                })
-                .ok();
-        }
-
-        Ok(selected_text)
     })
-    .await
-    .map(Some)
+    .await?;
+    if selected_text.is_empty() {
+        warn!(
+            "Clipboard did not change within {} ms, possibly no text selected",
+            max_wait_ms
+        );
+    } else {
+        MAX_WAIT_TIME
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current > 200).then(|| (current - 100).max(200))
+            })
+            .ok();
+    }
+    Ok(Some(selected_text))
 }
 
 // A sent system shortcut cannot be recalled. Keep the backup until the target
 // publishes its text or the normal copy timeout expires, even if the switch changes.
 pub(super) async fn wait_for_copied_text(
     max_wait_ms: u64,
-    mut read: impl FnMut() -> Result<String, AppError>,
+    mut read: impl FnMut(bool) -> Result<String, AppError>,
     accept: impl FnOnce() -> bool,
 ) -> String {
     const INTERVAL_MS: u64 = 5;
-    for _ in 0..max_wait_ms / INTERVAL_MS {
+    const IN_PLACE_INTERVAL_MS: u64 = 40;
+    let attempts = max_wait_ms / INTERVAL_MS;
+    for attempt in 0..attempts {
         tokio::time::sleep(Duration::from_millis(INTERVAL_MS)).await;
-        if let Ok(text) = read() {
+        // Revisions are cheap to poll. Comparing an unchanged board can read a
+        // large string, so check it less often and once more before timing out.
+        let probe_unchanged =
+            attempt % (IN_PLACE_INTERVAL_MS / INTERVAL_MS) == 0 || attempt + 1 == attempts;
+        if let Ok(text) = read(probe_unchanged) {
             if !text.is_empty() {
                 return if accept() { text } else { String::new() };
             }
