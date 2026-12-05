@@ -166,14 +166,14 @@ fn handle_mouse_event_with_modifiers(event: Event, read_modifiers: impl FnOnce()
             }
 
             // hide toolbar on key press
-            let _ = hide_toolbar(false);
+            let _ = hide_toolbar(None);
         }
         EventType::KeyRelease(Key::ShiftLeft) | EventType::KeyRelease(Key::ShiftRight) => {
             SHIFT_PRESSED.set(false);
         }
         EventType::Wheel { .. } if TOOLBAR_HIDE_ON_SCROLL.load(Ordering::Relaxed) => {
             // hide toolbar on wheel scroll
-            let _ = hide_toolbar(false);
+            let _ = hide_toolbar(None);
         }
         _ => (),
     }
@@ -262,8 +262,8 @@ fn handle_mouse_press() -> Result<(), AppError> {
         });
     }
 
-    // hide toolbar on mouse press
-    hide_toolbar(true)?;
+    // hide toolbar on mouse press outside it
+    hide_toolbar(Some(pos))?;
 
     Ok(())
 }
@@ -729,64 +729,77 @@ fn close_native_menu(
     Ok(false)
 }
 
-/// Hide toolbar if click is outside its bounds.
-fn hide_toolbar(check_position: bool) -> Result<(), AppError> {
+/// Hide the toolbar on input, or on a click outside it when `click` is given.
+///
+/// This runs in the input listener, which must never wait for the UI thread. On Windows
+/// it runs inside the system input hook, which Windows removes if it is too slow, and on
+/// macOS a late callback reads modifiers that have already changed. Window getters wait
+/// for the UI thread, so the check is queued there, ahead of any later toolbar show.
+fn hide_toolbar(click: Option<(f64, f64)>) -> Result<(), AppError> {
     // a toolbar docked to a pinned capture closes with the pin
     if TOOLBAR_DOCKED.load(Ordering::Relaxed) {
         return Ok(());
     }
 
-    // get toolbar window
-    let toolbar = APP_HANDLE
+    let app = APP_HANDLE
         .lock()?
-        .as_ref()
-        .and_then(|app| app.get_webview_window("toolbar"))
-        .ok_or("Toolbar window not available")?;
+        .clone()
+        .ok_or("Missing application handle")?;
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Err(error) = close_toolbar(&handle, click) {
+            debug!("Could not hide toolbar: {error}");
+        }
+    })?;
+    Ok(())
+}
 
-    // check if toolbar is visible
+/// Close the visible toolbar, unless `click` is inside it. Runs on the UI thread.
+fn close_toolbar(app: &tauri::AppHandle, click: Option<(f64, f64)>) -> Result<(), AppError> {
+    // the toolbar may have been docked while this request was queued
+    if TOOLBAR_DOCKED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let toolbar = app
+        .get_webview_window("toolbar")
+        .ok_or("Toolbar window not available")?;
     if !toolbar.is_visible().unwrap_or(false) {
         return Ok(());
     }
 
-    // if no need to check position, hide directly
-    if !check_position {
-        let _ = toolbar.close();
-        return Ok(());
+    if let Some(click) = click {
+        // get scale factor for coordinate conversion
+        #[cfg(target_os = "windows")]
+        let scale_factor = 1.0;
+        #[cfg(not(target_os = "windows"))]
+        let scale_factor = toolbar
+            .current_monitor()?
+            .map(|m| m.scale_factor())
+            .unwrap_or(1.0);
+
+        // convert to logical coordinates on macOS
+        let position = toolbar.outer_position()?;
+        let size = toolbar.outer_size()?;
+        let bounds = (
+            position.x as f64 / scale_factor,
+            position.y as f64 / scale_factor,
+            size.width as f64 / scale_factor,
+            size.height as f64 / scale_factor,
+        );
+        if !is_outside(click, bounds) {
+            return Ok(());
+        }
     }
 
-    // get mouse click position
-    let (click_x, click_y) = mouse_pos()?;
-
-    // get scale factor for coordinate conversion
-    #[cfg(target_os = "windows")]
-    let scale_factor = 1.0;
-    #[cfg(not(target_os = "windows"))]
-    let scale_factor = toolbar
-        .current_monitor()?
-        .map(|m| m.scale_factor())
-        .unwrap_or(1.0);
-
-    // get toolbar position and size
-    // convert to logical coordinates on macOS
-    let toolbar_pos = toolbar.outer_position()?;
-    let toolbar_size = toolbar.outer_size()?;
-    let toolbar_x = toolbar_pos.x as f64 / scale_factor;
-    let toolbar_y = toolbar_pos.y as f64 / scale_factor;
-    let toolbar_width = toolbar_size.width as f64 / scale_factor;
-    let toolbar_height = toolbar_size.height as f64 / scale_factor;
-
-    // check if click is outside toolbar bounds
-    let is_outside = click_x < toolbar_x
-        || click_x > toolbar_x + toolbar_width
-        || click_y < toolbar_y
-        || click_y > toolbar_y + toolbar_height;
-
-    if is_outside {
-        // the close request is intercepted in lib.rs to emit hide event
-        let _ = toolbar.close();
-    }
-
+    // the close request is intercepted in lib.rs to emit hide event
+    let _ = toolbar.close();
     Ok(())
+}
+
+/// Whether `point` lies outside `(x, y, width, height)`. Points on the edge are inside.
+fn is_outside((x, y): (f64, f64), (left, top, width, height): (f64, f64, f64, f64)) -> bool {
+    x < left || x > left + width || y < top || y > top + height
 }
 
 #[cfg(test)]
@@ -1258,6 +1271,17 @@ mod tests {
             chord | Modifiers::ALT,
             || unreachable!()
         ));
+    }
+
+    #[test]
+    fn toolbar_stays_open_for_clicks_inside_or_on_its_edge() {
+        let toolbar = (100.0, 50.0, 200.0, 40.0);
+        for inside in [(100.0, 50.0), (200.0, 70.0), (300.0, 90.0)] {
+            assert!(!is_outside(inside, toolbar), "{inside:?}");
+        }
+        for outside in [(99.5, 70.0), (300.5, 70.0), (200.0, 49.5), (200.0, 90.5)] {
+            assert!(is_outside(outside, toolbar), "{outside:?}");
+        }
     }
 
     #[test]
