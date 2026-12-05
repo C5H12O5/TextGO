@@ -121,6 +121,9 @@ pub fn handle_mouse_event(event: Event) {
     {
         return;
     }
+    // A selection read or a paste suspends shortcut handling while it holds the clipboard.
+    // A copy the user makes meanwhile must still be seen, or its restore would undo it.
+    detect_user_copy_operation(&event);
     // check if shortcut handling is suspended or paused, or a screen region is being selected
     if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0
         || SHORTCUT_PAUSED.load(Ordering::Relaxed)
@@ -131,9 +134,6 @@ pub fn handle_mouse_event(event: Event) {
             EventType::ButtonPress(Button::Left) | EventType::ButtonRelease(Button::Left)
         ) {
             DRAG_PRESS_WINDOW.set(None);
-        }
-        if COPY_ON_SELECT.load(Ordering::Relaxed) || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed) {
-            detect_user_copy_operation(&event);
         }
         if is_triple_click_tracked() {
             cancel_pending_click(true);
@@ -148,7 +148,6 @@ pub fn handle_mouse_event(event: Event) {
         return;
     }
 
-    detect_user_copy_operation(&event);
     if is_triple_click_tracked() {
         match event.event_type {
             EventType::KeyPress(_) | EventType::Wheel { .. } => cancel_pending_click(true),
@@ -223,11 +222,7 @@ fn detect_user_copy_operation(event: &Event) {
         EventType::KeyPress(key) => {
             update_copy_modifier_state(key, true);
 
-            let automatic = COPY_ON_SELECT.load(Ordering::Relaxed)
-                || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed);
-            if COPY_MODIFIER_PRESSED.get()
-                && is_manual_copy_key(key, cfg!(target_os = "windows"), automatic)
-            {
+            if COPY_MODIFIER_PRESSED.get() && is_manual_copy_key(key, cfg!(target_os = "windows")) {
                 handle_manual_copy();
             }
         }
@@ -238,8 +233,9 @@ fn detect_user_copy_operation(event: &Event) {
     }
 }
 
-fn is_manual_copy_key(key: Key, windows: bool, automatic: bool) -> bool {
-    key == Key::KeyC || (windows && automatic && key == Key::Insert)
+// Ctrl+Insert is the other standard copy chord on Windows.
+fn is_manual_copy_key(key: Key, windows: bool) -> bool {
+    key == Key::KeyC || (windows && key == Key::Insert)
 }
 
 /// Update platform copy modifier state (Ctrl on Windows, Command on macOS).
@@ -1219,16 +1215,11 @@ mod tests {
     }
 
     #[test]
-    fn manual_insert_only_interrupts_an_active_windows_auto_copy() {
+    fn ctrl_insert_is_a_manual_copy_only_on_windows() {
         for windows in [true, false] {
-            for automatic in [true, false] {
-                assert!(is_manual_copy_key(Key::KeyC, windows, automatic));
-                assert_eq!(
-                    is_manual_copy_key(Key::Insert, windows, automatic),
-                    windows && automatic
-                );
-                assert!(!is_manual_copy_key(Key::KeyV, windows, automatic));
-            }
+            assert!(is_manual_copy_key(Key::KeyC, windows));
+            assert_eq!(is_manual_copy_key(Key::Insert, windows), windows);
+            assert!(!is_manual_copy_key(Key::KeyV, windows));
         }
     }
 
@@ -1267,14 +1258,20 @@ mod tests {
         #[cfg(target_os = "windows")]
         let modifier = Key::ControlLeft;
 
-        // Exercise the listener both while shortcuts are paused and after a late synthetic release.
-        for (paused, marker, should_interrupt) in [
-            (false, SIMULATED_INPUT_MARKER, false),
-            (true, SIMULATED_INPUT_MARKER, false),
-            (true, 0, false),
-            (false, 0, true),
-            (false, enigo::EVENT_MARKER, true),
+        // Exercise the listener while a selection read suspends shortcuts (copy on select
+        // off), while they are paused, and after a late synthetic release.
+        for (suspended, paused, marker, should_interrupt) in [
+            (false, false, SIMULATED_INPUT_MARKER, false),
+            (true, false, SIMULATED_INPUT_MARKER, false),
+            (false, true, SIMULATED_INPUT_MARKER, false),
+            (true, false, 0, true),
+            (true, false, enigo::EVENT_MARKER, true),
+            (false, true, 0, true),
+            (false, false, 0, true),
+            (false, false, enigo::EVENT_MARKER, true),
         ] {
+            assert!(!COPY_ON_SELECT.load(Ordering::Relaxed));
+            let _suspended = suspended.then(ShortcutHandlerGuard::suspend);
             SHORTCUT_PAUSED.store(paused, Ordering::Relaxed);
             COPY_MODIFIER_PRESSED.set(false);
             let pending_copy = CopyEpoch::current();
@@ -1295,10 +1292,12 @@ mod tests {
                 };
                 handle_mouse_event(event);
             }
+            SHORTCUT_PAUSED.store(false, Ordering::Relaxed);
             assert_eq!(
                 pending_copy != CopyEpoch::current(),
                 should_interrupt,
-                "unexpected copy interruption for marker {marker:#x}",
+                "unexpected copy interruption for marker {marker:#x} \
+                 (suspended: {suspended}, paused: {paused})",
             );
         }
     }

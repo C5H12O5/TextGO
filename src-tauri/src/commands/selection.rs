@@ -1,5 +1,5 @@
 use crate::commands::clipboard::{
-    capture_automatic_clipboard, get_clipboard_text, with_clipboard_backup, CopyGuard,
+    capture_automatic_clipboard, get_copied_text, with_read_backup, CopyGuard, ReadStart,
 };
 use crate::commands::keyboard::send_copy_keys;
 use crate::commands::shortcut::ShortcutHandlerGuard;
@@ -45,6 +45,9 @@ pub(crate) async fn read_selection(
     // Ordinary reads keep the existing suspension. An automatic read must still see
     // the physical third click while a double-click copy is being processed.
     let _guard = (!guard.is_automatic()).then(ShortcutHandlerGuard::suspend);
+    // A manual copy from here on is of the selection being read, and a fallback keeps it.
+    // Automatic reads track manual copies in their own capture.
+    let start = (!guard.is_automatic()).then(ReadStart::now);
     if !guard.can_read() {
         return Ok(Some(String::new()));
     }
@@ -53,7 +56,7 @@ pub(crate) async fn read_selection(
     let automatic = guard.is_automatic();
     if let Some(text) = native_result(platform::get_selection(automatic).ok().flatten(), automatic)
     {
-        guard.cache_selection(None);
+        guard.forget_selection();
         if should_copy_selection(automatic, &text) {
             let selected = text.clone();
             match guard
@@ -76,7 +79,7 @@ pub(crate) async fn read_selection(
 
     // if native API fails, fall back to clipboard method
     warn!("Failed to get selection natively, fallback to clipboard method");
-    let Some(text) = get_selection_fallback(app, mouse, guard).await? else {
+    let Some(text) = get_selection_fallback(app, mouse, guard, start).await? else {
         return Ok(None);
     };
     Ok(Some(confirmed_fallback(text, || guard.can_read())))
@@ -95,8 +98,9 @@ async fn get_selection_fallback(
     app: AppHandle,
     mouse: bool,
     guard: CopyGuard,
+    start: Option<ReadStart>,
 ) -> Result<Option<String>, AppError> {
-    guard.cache_selection(None);
+    guard.forget_selection();
     if let CopyGuard::Automatic(_, source) = guard {
         // A normal Shift+click often releases Shift just after mouse-up. Give it
         // time before using WM_COPY for controls whose modifiers remain held.
@@ -121,13 +125,18 @@ async fn get_selection_fallback(
         .await;
     }
 
-    with_clipboard_backup(true, || async move {
+    let start = start.unwrap_or_else(ReadStart::now);
+    with_read_backup(guard, start, |baseline| async move {
         let _ = app.run_on_main_thread(move || {
             let _ = send_copy_keys(Some(false), Some(!mouse));
         });
         let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
-        let selected_text =
-            wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await;
+        let selected_text = wait_for_copied_text(
+            max_wait_ms,
+            || get_copied_text(baseline),
+            || guard.can_read(),
+        )
+        .await;
 
         if selected_text.is_empty() {
             warn!(
@@ -135,7 +144,6 @@ async fn get_selection_fallback(
                 max_wait_ms
             );
         } else {
-            guard.cache_selection(Some(&selected_text));
             // adjust max wait time for next time
             MAX_WAIT_TIME
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {

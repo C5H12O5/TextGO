@@ -41,7 +41,7 @@ pub async fn enter_text(
         let anchor = platform::get_paste_anchor().ok();
 
         // set clipboard text
-        write_paste_text(text.clone())?;
+        let pasted = write_paste_text(text.clone())?;
 
         // send paste shortcut
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -57,7 +57,7 @@ pub async fn enter_text(
             None => tokio::time::sleep(PASTE_SETTLE_DELAY).await,
         }
 
-        Ok(())
+        Ok(pasted)
     };
 
     // keep text in clipboard if clipboard is true, otherwise backup and restore
