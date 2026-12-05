@@ -14,64 +14,24 @@ use crate::{
 use enigo::{Direction, Key as EnigoKey, Keyboard, Mouse};
 use log::{debug, warn};
 use rdev::{Button, Event, EventType, Key};
-use std::cell::Cell;
+use std::cell::{Cell, LazyCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
+use tauri_plugin_global_shortcut::Modifiers;
 
 #[cfg(target_os = "windows")]
-const WINDOWS_KEY_C: u32 = 0x43;
+const PLATFORM_KEY_C: u32 = 0x43;
 #[cfg(target_os = "windows")]
-const WINDOWS_LEFT_CONTROL: i32 = 0xA2;
-#[cfg(target_os = "windows")]
-const WINDOWS_RIGHT_CONTROL: i32 = 0xA3;
-
-#[cfg(target_os = "windows")]
-#[link(name = "user32")]
-unsafe extern "system" {
-    unsafe fn GetAsyncKeyState(vkey: i32) -> i16;
-}
-
-#[cfg(target_os = "windows")]
-fn windows_control_key_pressed() -> bool {
-    let left_control_state = unsafe { GetAsyncKeyState(WINDOWS_LEFT_CONTROL) } as u16;
-    let right_control_state = unsafe { GetAsyncKeyState(WINDOWS_RIGHT_CONTROL) } as u16;
-
-    left_control_state & 0x8000 != 0 || right_control_state & 0x8000 != 0
-}
-
+const COPY_MODIFIER: Modifiers = Modifiers::CONTROL;
 #[cfg(target_os = "macos")]
-const MACOS_KEY_C: u32 = 8;
+const COPY_MODIFIER: Modifiers = Modifiers::SUPER;
+#[cfg(target_os = "macos")]
+const PLATFORM_KEY_C: u32 = 8;
 #[cfg(target_os = "macos")]
 const MACOS_LEFT_COMMAND: u32 = 55;
 #[cfg(target_os = "macos")]
 const MACOS_RIGHT_COMMAND: u32 = 54;
-#[cfg(target_os = "macos")]
-const CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
-
-#[cfg(target_os = "macos")]
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    unsafe fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
-}
-
-#[cfg(target_os = "macos")]
-fn macos_command_key_pressed() -> bool {
-    let left_command_pressed = unsafe {
-        CGEventSourceKeyState(
-            CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE,
-            MACOS_LEFT_COMMAND as u16,
-        )
-    };
-    let right_command_pressed = unsafe {
-        CGEventSourceKeyState(
-            CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE,
-            MACOS_RIGHT_COMMAND as u16,
-        )
-    };
-
-    left_command_pressed || right_command_pressed
-}
 
 /// Mouse click data.
 #[derive(Clone, Copy)]
@@ -96,7 +56,6 @@ thread_local! {
     static IS_DRAGGING: Cell<bool> = const { Cell::new(false) };
     static IS_VALID_CURSOR: Cell<bool> = const { Cell::new(false) };
     static SHIFT_PRESSED: Cell<bool> = const { Cell::new(false) };
-    static COPY_MODIFIER_PRESSED: Cell<bool> = const { Cell::new(false) };
     // a press inside the pinned capture moves it or selects its recognized text
     static PRESS_IN_PIN: Cell<bool> = const { Cell::new(false) };
 }
@@ -111,6 +70,10 @@ const TRIPLE_CLICK_SHORTCUT: &str = "MouseClick+MouseClick+MouseClick";
 
 /// Handle mouse event.
 pub fn handle_mouse_event(event: Event) {
+    handle_mouse_event_with_modifiers(event, platform::copy_modifiers);
+}
+
+fn handle_mouse_event_with_modifiers(event: Event, read_modifiers: impl FnOnce() -> Modifiers) {
     // An automatic copy must not look like physical input cancelling a pending double click.
     if event.extra_data as u64 == u64::from(SIMULATED_INPUT_MARKER)
         && (COPY_ON_SELECT.load(Ordering::Relaxed) || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed))
@@ -121,6 +84,11 @@ pub fn handle_mouse_event(event: Event) {
     {
         return;
     }
+    // A selection read or a paste suspends shortcut handling while it holds the clipboard.
+    // A copy the user makes meanwhile must still be seen, or its restore would undo it.
+    // Sample the system only for a candidate copy key. Modifier events can be lost.
+    let modifiers = LazyCell::new(read_modifiers);
+    detect_user_copy_operation(&event, || *modifiers);
     // check if shortcut handling is suspended or paused, or a screen region is being selected
     if SHORTCUT_SUSPEND.load(Ordering::Relaxed) > 0
         || SHORTCUT_PAUSED.load(Ordering::Relaxed)
@@ -131,9 +99,6 @@ pub fn handle_mouse_event(event: Event) {
             EventType::ButtonPress(Button::Left) | EventType::ButtonRelease(Button::Left)
         ) {
             DRAG_PRESS_WINDOW.set(None);
-        }
-        if COPY_ON_SELECT.load(Ordering::Relaxed) || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed) {
-            detect_user_copy_operation(&event);
         }
         if is_triple_click_tracked() {
             cancel_pending_click(true);
@@ -148,7 +113,6 @@ pub fn handle_mouse_event(event: Event) {
         return;
     }
 
-    detect_user_copy_operation(&event);
     if is_triple_click_tracked() {
         match event.event_type {
             EventType::KeyPress(_) | EventType::Wheel { .. } => cancel_pending_click(true),
@@ -194,65 +158,62 @@ pub fn handle_mouse_event(event: Event) {
             }
 
             // close native action menu on key press
-            if matches!(close_native_menu(key, event.platform_code), Ok(true)) {
+            if matches!(
+                close_native_menu(key, event.platform_code, || *modifiers),
+                Ok(true)
+            ) {
                 return;
             }
 
             // hide toolbar on key press
-            let _ = hide_toolbar(false);
+            let _ = hide_toolbar(None);
         }
         EventType::KeyRelease(Key::ShiftLeft) | EventType::KeyRelease(Key::ShiftRight) => {
             SHIFT_PRESSED.set(false);
         }
         EventType::Wheel { .. } if TOOLBAR_HIDE_ON_SCROLL.load(Ordering::Relaxed) => {
             // hide toolbar on wheel scroll
-            let _ = hide_toolbar(false);
+            let _ = hide_toolbar(None);
         }
         _ => (),
     }
 }
 
 /// Observe manual copies, ignoring all input injected by TextGO.
-fn detect_user_copy_operation(event: &Event) {
+fn detect_user_copy_operation(event: &Event, read_modifiers: impl FnOnce() -> Modifiers) {
     // Our copy events can arrive after the selection's suspension guard has been dropped.
     if event.extra_data as u64 == u64::from(SIMULATED_INPUT_MARKER) {
         return;
     }
 
-    match event.event_type {
-        EventType::KeyPress(key) => {
-            update_copy_modifier_state(key, true);
-
-            let automatic = COPY_ON_SELECT.load(Ordering::Relaxed)
-                || AUTOMATIC_COPY_KEYS.load(Ordering::Relaxed);
-            if COPY_MODIFIER_PRESSED.get()
-                && is_manual_copy_key(key, cfg!(target_os = "windows"), automatic)
-            {
-                handle_manual_copy();
-            }
+    let EventType::KeyPress(key) = event.event_type else {
+        return;
+    };
+    if is_manual_copy_key(key, cfg!(target_os = "windows")) {
+        let modifiers = read_modifiers();
+        let copy = modifiers == COPY_MODIFIER;
+        #[cfg(target_os = "windows")]
+        let copy = copy || terminal_copy_chord(key, modifiers, platform::windows_terminal_focused);
+        if copy {
+            handle_manual_copy();
         }
-        EventType::KeyRelease(key) => {
-            update_copy_modifier_state(key, false);
-        }
-        _ => (),
     }
 }
 
-fn is_manual_copy_key(key: Key, windows: bool, automatic: bool) -> bool {
-    key == Key::KeyC || (windows && automatic && key == Key::Insert)
+// Ctrl+Insert is the other standard copy chord on Windows.
+fn is_manual_copy_key(key: Key, windows: bool) -> bool {
+    key == Key::KeyC || (windows && key == Key::Insert)
 }
 
-/// Update platform copy modifier state (Ctrl on Windows, Command on macOS).
-fn update_copy_modifier_state(key: Key, pressed: bool) {
-    #[cfg(target_os = "windows")]
-    if matches!(key, Key::ControlLeft | Key::ControlRight) {
-        COPY_MODIFIER_PRESSED.set(pressed);
-    }
-
-    #[cfg(target_os = "macos")]
-    if matches!(key, Key::MetaLeft | Key::MetaRight) {
-        COPY_MODIFIER_PRESSED.set(pressed);
-    }
+// Windows Terminal also binds Ctrl+Shift+C to Copy. In a browser the same
+// chord can open the element inspector without writing to the clipboard.
+#[cfg(any(target_os = "windows", test))]
+fn terminal_copy_chord(
+    key: Key,
+    modifiers: Modifiers,
+    terminal_focused: impl FnOnce() -> bool,
+) -> bool {
+    key == Key::KeyC && modifiers == (Modifiers::CONTROL | Modifiers::SHIFT) && terminal_focused()
 }
 
 /// Handle mouse press event (detect drag start).
@@ -301,8 +262,8 @@ fn handle_mouse_press() -> Result<(), AppError> {
         });
     }
 
-    // hide toolbar on mouse press
-    hide_toolbar(true)?;
+    // hide toolbar on mouse press outside it
+    hide_toolbar(Some(pos))?;
 
     Ok(())
 }
@@ -700,10 +661,11 @@ fn emit_event(shortcut: &'static str, click_epoch: Option<u64>) -> Result<(), Ap
 
 /// Close native action menu if it is open.
 /// Returns true when the key was handled and should not hide the toolbar.
-fn close_native_menu(key: Key, platform_code: u32) -> Result<bool, AppError> {
-    #[cfg(target_os = "windows")]
-    let _ = platform_code;
-
+fn close_native_menu(
+    key: Key,
+    platform_code: u32,
+    read_modifiers: impl FnOnce() -> Modifiers,
+) -> Result<bool, AppError> {
     if !TOOLBAR_MENU_OPEN.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -725,13 +687,8 @@ fn close_native_menu(key: Key, platform_code: u32) -> Result<bool, AppError> {
         return Ok(true);
     }
 
-    #[cfg(target_os = "windows")]
-    let copy_shortcut = (matches!(key, Key::KeyC) || platform_code == WINDOWS_KEY_C)
-        && (COPY_MODIFIER_PRESSED.get() || windows_control_key_pressed());
-
-    #[cfg(target_os = "macos")]
-    let copy_shortcut = (matches!(key, Key::KeyC) || platform_code == MACOS_KEY_C)
-        && (COPY_MODIFIER_PRESSED.get() || macos_command_key_pressed());
+    let copy_shortcut =
+        (key == Key::KeyC || platform_code == PLATFORM_KEY_C) && read_modifiers() == COPY_MODIFIER;
 
     if TOOLBAR_MENU_OPEN.swap(false, Ordering::Relaxed) {
         tauri::async_runtime::spawn(async move {
@@ -772,64 +729,77 @@ fn close_native_menu(key: Key, platform_code: u32) -> Result<bool, AppError> {
     Ok(false)
 }
 
-/// Hide toolbar if click is outside its bounds.
-fn hide_toolbar(check_position: bool) -> Result<(), AppError> {
+/// Hide the toolbar on input, or on a click outside it when `click` is given.
+///
+/// This runs in the input listener, which must never wait for the UI thread. On Windows
+/// it runs inside the system input hook, which Windows removes if it is too slow, and on
+/// macOS a late callback reads modifiers that have already changed. Window getters wait
+/// for the UI thread, so the check is queued there, ahead of any later toolbar show.
+fn hide_toolbar(click: Option<(f64, f64)>) -> Result<(), AppError> {
     // a toolbar docked to a pinned capture closes with the pin
     if TOOLBAR_DOCKED.load(Ordering::Relaxed) {
         return Ok(());
     }
 
-    // get toolbar window
-    let toolbar = APP_HANDLE
+    let app = APP_HANDLE
         .lock()?
-        .as_ref()
-        .and_then(|app| app.get_webview_window("toolbar"))
-        .ok_or("Toolbar window not available")?;
+        .clone()
+        .ok_or("Missing application handle")?;
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Err(error) = close_toolbar(&handle, click) {
+            debug!("Could not hide toolbar: {error}");
+        }
+    })?;
+    Ok(())
+}
 
-    // check if toolbar is visible
+/// Close the visible toolbar, unless `click` is inside it. Runs on the UI thread.
+fn close_toolbar(app: &tauri::AppHandle, click: Option<(f64, f64)>) -> Result<(), AppError> {
+    // the toolbar may have been docked while this request was queued
+    if TOOLBAR_DOCKED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let toolbar = app
+        .get_webview_window("toolbar")
+        .ok_or("Toolbar window not available")?;
     if !toolbar.is_visible().unwrap_or(false) {
         return Ok(());
     }
 
-    // if no need to check position, hide directly
-    if !check_position {
-        let _ = toolbar.close();
-        return Ok(());
+    if let Some(click) = click {
+        // get scale factor for coordinate conversion
+        #[cfg(target_os = "windows")]
+        let scale_factor = 1.0;
+        #[cfg(not(target_os = "windows"))]
+        let scale_factor = toolbar
+            .current_monitor()?
+            .map(|m| m.scale_factor())
+            .unwrap_or(1.0);
+
+        // convert to logical coordinates on macOS
+        let position = toolbar.outer_position()?;
+        let size = toolbar.outer_size()?;
+        let bounds = (
+            position.x as f64 / scale_factor,
+            position.y as f64 / scale_factor,
+            size.width as f64 / scale_factor,
+            size.height as f64 / scale_factor,
+        );
+        if !is_outside(click, bounds) {
+            return Ok(());
+        }
     }
 
-    // get mouse click position
-    let (click_x, click_y) = mouse_pos()?;
-
-    // get scale factor for coordinate conversion
-    #[cfg(target_os = "windows")]
-    let scale_factor = 1.0;
-    #[cfg(not(target_os = "windows"))]
-    let scale_factor = toolbar
-        .current_monitor()?
-        .map(|m| m.scale_factor())
-        .unwrap_or(1.0);
-
-    // get toolbar position and size
-    // convert to logical coordinates on macOS
-    let toolbar_pos = toolbar.outer_position()?;
-    let toolbar_size = toolbar.outer_size()?;
-    let toolbar_x = toolbar_pos.x as f64 / scale_factor;
-    let toolbar_y = toolbar_pos.y as f64 / scale_factor;
-    let toolbar_width = toolbar_size.width as f64 / scale_factor;
-    let toolbar_height = toolbar_size.height as f64 / scale_factor;
-
-    // check if click is outside toolbar bounds
-    let is_outside = click_x < toolbar_x
-        || click_x > toolbar_x + toolbar_width
-        || click_y < toolbar_y
-        || click_y > toolbar_y + toolbar_height;
-
-    if is_outside {
-        // the close request is intercepted in lib.rs to emit hide event
-        let _ = toolbar.close();
-    }
-
+    // the close request is intercepted in lib.rs to emit hide event
+    let _ = toolbar.close();
     Ok(())
+}
+
+/// Whether `point` lies outside `(x, y, width, height)`. Points on the edge are inside.
+fn is_outside((x, y): (f64, f64), (left, top, width, height): (f64, f64, f64, f64)) -> bool {
+    x < left || x > left + width || y < top || y > top + height
 }
 
 #[cfg(test)]
@@ -1219,16 +1189,11 @@ mod tests {
     }
 
     #[test]
-    fn manual_insert_only_interrupts_an_active_windows_auto_copy() {
+    fn ctrl_insert_is_a_manual_copy_only_on_windows() {
         for windows in [true, false] {
-            for automatic in [true, false] {
-                assert!(is_manual_copy_key(Key::KeyC, windows, automatic));
-                assert_eq!(
-                    is_manual_copy_key(Key::Insert, windows, automatic),
-                    windows && automatic
-                );
-                assert!(!is_manual_copy_key(Key::KeyV, windows, automatic));
-            }
+            assert!(is_manual_copy_key(Key::KeyC, windows));
+            assert_eq!(is_manual_copy_key(Key::Insert, windows), windows);
+            assert!(!is_manual_copy_key(Key::KeyV, windows));
         }
     }
 
@@ -1260,6 +1225,66 @@ mod tests {
     }
 
     #[test]
+    fn manual_copy_uses_current_modifiers_after_missed_press_or_release() {
+        let _test = lock_shared_state();
+        let _suspended = ShortcutHandlerGuard::suspend();
+        #[cfg(target_os = "macos")]
+        let other = Modifiers::CONTROL;
+        #[cfg(target_os = "windows")]
+        let other = Modifiers::SUPER;
+        let key = |event_type, modifiers| {
+            handle_mouse_event_with_modifiers(
+                Event {
+                    time: SystemTime::now(),
+                    unicode: None,
+                    event_type,
+                    platform_code: 0,
+                    position_code: 0,
+                    usb_hid: 0,
+                    extra_data: 0,
+                },
+                || modifiers,
+            )
+        };
+        let before = CopyEpoch::current();
+        // The observer missed both Alt-up and the start of the next copy chord.
+        key(EventType::KeyPress(Key::Alt), Modifiers::ALT);
+        for extra in [Modifiers::ALT, other, Modifiers::FN] {
+            key(EventType::KeyPress(Key::KeyC), COPY_MODIFIER | extra);
+            assert_eq!(CopyEpoch::current(), before);
+        }
+        key(EventType::KeyPress(Key::KeyC), COPY_MODIFIER);
+        let copied = CopyEpoch::current();
+        assert_ne!(copied, before);
+        key(EventType::KeyPress(Key::KeyC), Modifiers::empty());
+        assert_eq!(CopyEpoch::current(), copied);
+    }
+
+    #[test]
+    fn shift_copy_is_specific_to_windows_terminal() {
+        let chord = Modifiers::CONTROL | Modifiers::SHIFT;
+        assert!(terminal_copy_chord(Key::KeyC, chord, || true));
+        assert!(!terminal_copy_chord(Key::KeyC, chord, || false));
+        assert!(!terminal_copy_chord(Key::Insert, chord, || unreachable!()));
+        assert!(!terminal_copy_chord(
+            Key::KeyC,
+            chord | Modifiers::ALT,
+            || unreachable!()
+        ));
+    }
+
+    #[test]
+    fn toolbar_stays_open_for_clicks_inside_or_on_its_edge() {
+        let toolbar = (100.0, 50.0, 200.0, 40.0);
+        for inside in [(100.0, 50.0), (200.0, 70.0), (300.0, 90.0)] {
+            assert!(!is_outside(inside, toolbar), "{inside:?}");
+        }
+        for outside in [(99.5, 70.0), (300.5, 70.0), (200.0, 49.5), (200.0, 90.5)] {
+            assert!(is_outside(outside, toolbar), "{outside:?}");
+        }
+    }
+
+    #[test]
     fn copy_detection_distinguishes_simulated_and_user_input() {
         let _test = lock_shared_state();
         #[cfg(target_os = "macos")]
@@ -1267,16 +1292,21 @@ mod tests {
         #[cfg(target_os = "windows")]
         let modifier = Key::ControlLeft;
 
-        // Exercise the listener both while shortcuts are paused and after a late synthetic release.
-        for (paused, marker, should_interrupt) in [
-            (false, SIMULATED_INPUT_MARKER, false),
-            (true, SIMULATED_INPUT_MARKER, false),
-            (true, 0, false),
-            (false, 0, true),
-            (false, enigo::EVENT_MARKER, true),
+        // Exercise the listener while a selection read suspends shortcuts (copy on select
+        // off), while they are paused, and after a late synthetic release.
+        for (suspended, paused, marker, should_interrupt) in [
+            (false, false, SIMULATED_INPUT_MARKER, false),
+            (true, false, SIMULATED_INPUT_MARKER, false),
+            (false, true, SIMULATED_INPUT_MARKER, false),
+            (true, false, 0, true),
+            (true, false, enigo::EVENT_MARKER, true),
+            (false, true, 0, true),
+            (false, false, 0, true),
+            (false, false, enigo::EVENT_MARKER, true),
         ] {
+            assert!(!COPY_ON_SELECT.load(Ordering::Relaxed));
+            let _suspended = suspended.then(ShortcutHandlerGuard::suspend);
             SHORTCUT_PAUSED.store(paused, Ordering::Relaxed);
-            COPY_MODIFIER_PRESSED.set(false);
             let pending_copy = CopyEpoch::current();
             for event_type in [
                 EventType::KeyPress(modifier),
@@ -1293,12 +1323,14 @@ mod tests {
                     usb_hid: 0,
                     extra_data: marker as _,
                 };
-                handle_mouse_event(event);
+                handle_mouse_event_with_modifiers(event, || COPY_MODIFIER);
             }
+            SHORTCUT_PAUSED.store(false, Ordering::Relaxed);
             assert_eq!(
                 pending_copy != CopyEpoch::current(),
                 should_interrupt,
-                "unexpected copy interruption for marker {marker:#x}",
+                "unexpected copy interruption for marker {marker:#x} \
+                 (suspended: {suspended}, paused: {paused})",
             );
         }
     }

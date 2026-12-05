@@ -336,6 +336,8 @@ pub fn run() {
 /// Application setup function.
 fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let app_handle = app.app_handle().clone();
+    #[cfg(target_os = "windows")]
+    platform::init_clipboard_window(&app_handle)?;
 
     // store app handle globally
     if let Ok(mut handle) = APP_HANDLE.lock() {

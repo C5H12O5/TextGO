@@ -1,4 +1,4 @@
-use crate::commands::clipboard::{with_paste_clipboard, write_paste_text};
+use crate::commands::clipboard::with_paste_clipboard;
 use crate::commands::keyboard::send_paste_keys;
 use crate::commands::shortcut::ShortcutHandlerGuard;
 use crate::error::AppError;
@@ -35,18 +35,18 @@ pub async fn enter_text(
     // suspend shortcut handling to avoid interference
     let _guard = ShortcutHandlerGuard::suspend();
 
-    // core logic for entering text
-    let do_enter_text = || async move {
-        // capture the selection before the paste so its result can be recognized later
-        let anchor = platform::get_paste_anchor().ok();
-
-        // set clipboard text
-        write_paste_text(text.clone())?;
-
+    let clipboard_text = text.clone();
+    let do_enter_text = |anchor, pasted| async move {
         // send paste shortcut
         let (sender, receiver) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
-            let _ = sender.send(send_paste_keys(Some(false), Some(true)));
+            // Another application may have copied while this callback was queued.
+            let result = if platform::clipboard_revision() == pasted {
+                send_paste_keys(Some(false), Some(true))
+            } else {
+                Err("Clipboard changed before paste".into())
+            };
+            let _ = sender.send(result);
         })?;
         receiver.await.map_err(|error| error.to_string())??;
 
@@ -61,7 +61,13 @@ pub async fn enter_text(
     };
 
     // keep text in clipboard if clipboard is true, otherwise backup and restore
-    with_paste_clipboard(clipboard.unwrap_or(false), do_enter_text).await
+    with_paste_clipboard(
+        clipboard_text,
+        clipboard.unwrap_or(false),
+        || platform::get_paste_anchor().ok(),
+        do_enter_text,
+    )
+    .await
 }
 
 /// Wait for the target to report the paste, then select the inserted text.

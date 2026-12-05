@@ -1,5 +1,5 @@
 use crate::commands::clipboard::{
-    capture_automatic_clipboard, get_clipboard_text, with_clipboard_backup, CopyGuard,
+    capture_automatic_clipboard, read_clipboard_selection, CopyGuard, ReadStart,
 };
 use crate::commands::keyboard::send_copy_keys;
 use crate::commands::shortcut::ShortcutHandlerGuard;
@@ -45,6 +45,9 @@ pub(crate) async fn read_selection(
     // Ordinary reads keep the existing suspension. An automatic read must still see
     // the physical third click while a double-click copy is being processed.
     let _guard = (!guard.is_automatic()).then(ShortcutHandlerGuard::suspend);
+    // A manual copy from here on is of the selection being read, and a fallback keeps it.
+    // Automatic reads track manual copies in their own capture.
+    let start = (!guard.is_automatic()).then(ReadStart::now);
     if !guard.can_read() {
         return Ok(Some(String::new()));
     }
@@ -53,7 +56,7 @@ pub(crate) async fn read_selection(
     let automatic = guard.is_automatic();
     if let Some(text) = native_result(platform::get_selection(automatic).ok().flatten(), automatic)
     {
-        guard.cache_selection(None);
+        guard.forget_selection();
         if should_copy_selection(automatic, &text) {
             let selected = text.clone();
             match guard
@@ -76,7 +79,7 @@ pub(crate) async fn read_selection(
 
     // if native API fails, fall back to clipboard method
     warn!("Failed to get selection natively, fallback to clipboard method");
-    let Some(text) = get_selection_fallback(app, mouse, guard).await? else {
+    let Some(text) = get_selection_fallback(app, mouse, guard, start).await? else {
         return Ok(None);
     };
     Ok(Some(confirmed_fallback(text, || guard.can_read())))
@@ -95,8 +98,9 @@ async fn get_selection_fallback(
     app: AppHandle,
     mouse: bool,
     guard: CopyGuard,
+    start: Option<ReadStart>,
 ) -> Result<Option<String>, AppError> {
-    guard.cache_selection(None);
+    guard.forget_selection();
     if let CopyGuard::Automatic(_, source) = guard {
         // A normal Shift+click often releases Shift just after mouse-up. Give it
         // time before using WM_COPY for controls whose modifiers remain held.
@@ -121,50 +125,47 @@ async fn get_selection_fallback(
         .await;
     }
 
-    with_clipboard_backup(true, || async move {
+    let start = start.unwrap_or_else(ReadStart::now);
+    let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
+    let selected_text = read_clipboard_selection(guard, start, max_wait_ms, || {
         let _ = app.run_on_main_thread(move || {
             let _ = send_copy_keys(Some(false), Some(!mouse));
         });
-        let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
-        let selected_text =
-            wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await;
-
-        if selected_text.is_empty() {
-            warn!(
-                "Clipboard did not change within {} ms, possibly no text selected",
-                max_wait_ms
-            );
-        } else {
-            guard.cache_selection(Some(&selected_text));
-            // adjust max wait time for next time
-            MAX_WAIT_TIME
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    if current > 200 {
-                        Some((current - 100).max(200))
-                    } else {
-                        Some(current)
-                    }
-                })
-                .ok();
-        }
-
-        Ok(selected_text)
     })
-    .await
-    .map(Some)
+    .await?;
+    if selected_text.is_empty() {
+        warn!(
+            "Clipboard did not change within {} ms, possibly no text selected",
+            max_wait_ms
+        );
+    } else {
+        MAX_WAIT_TIME
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current > 200).then(|| (current - 100).max(200))
+            })
+            .ok();
+    }
+    Ok(Some(selected_text))
 }
 
 // A sent system shortcut cannot be recalled. Keep the backup until the target
 // publishes its text or the normal copy timeout expires, even if the switch changes.
 pub(super) async fn wait_for_copied_text(
     max_wait_ms: u64,
-    mut read: impl FnMut() -> Result<String, AppError>,
+    check_in_place: bool,
+    mut read: impl FnMut(bool) -> Result<String, AppError>,
     accept: impl FnOnce() -> bool,
 ) -> String {
     const INTERVAL_MS: u64 = 5;
-    for _ in 0..max_wait_ms / INTERVAL_MS {
+    const IN_PLACE_INTERVAL_MS: u64 = 40;
+    let attempts = max_wait_ms / INTERVAL_MS;
+    for attempt in 0..attempts {
         tokio::time::sleep(Duration::from_millis(INTERVAL_MS)).await;
-        if let Ok(text) = read() {
+        // AppKit can update text in place. On Windows leave the clipboard free
+        // for the source, then request delayed rendering once before timing out.
+        let probe_unchanged = attempt + 1 == attempts
+            || (check_in_place && attempt % (IN_PLACE_INTERVAL_MS / INTERVAL_MS) == 0);
+        if let Ok(text) = read(probe_unchanged) {
             if !text.is_empty() {
                 return if accept() { text } else { String::new() };
             }

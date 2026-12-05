@@ -343,6 +343,10 @@ fn parse_shortcut(shortcut: &str) -> Result<Shortcut, AppError> {
 #[cfg(test)]
 #[test]
 fn suspension_guard_is_nest_safe() {
+    // The listener tests suspend shortcuts too.
+    let _test = crate::commands::COPY_STATE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let initial = SHORTCUT_SUSPEND.load(Ordering::Relaxed);
     let outer = ShortcutHandlerGuard::suspend();
     {

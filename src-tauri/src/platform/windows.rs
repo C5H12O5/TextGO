@@ -127,7 +127,6 @@ pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetClipboardSequenceNumber() -> u32;
-    fn GetAsyncKeyState(key: i32) -> i16;
 }
 
 pub(crate) fn clipboard_revision() -> Option<u64> {
@@ -135,19 +134,40 @@ pub(crate) fn clipboard_revision() -> Option<u64> {
     (revision != 0).then_some(u64::from(revision))
 }
 
-pub(crate) fn copy_modifier_down() -> bool {
-    // Shift, Ctrl, Alt (including AltGr), left and right Windows keys.
-    [0x10, 0x11, 0x12, 0x5b, 0x5c]
-        .iter()
-        .any(|&key| unsafe { GetAsyncKeyState(key) < 0 })
+pub(crate) fn copy_modifiers() -> tauri_plugin_global_shortcut::Modifiers {
+    use tauri_plugin_global_shortcut::Modifiers;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+
+    let down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 };
+    let mut modifiers = Modifiers::empty();
+    modifiers.set(Modifiers::CONTROL, down(VK_CONTROL));
+    modifiers.set(Modifiers::SHIFT, down(VK_SHIFT));
+    modifiers.set(Modifiers::ALT, down(VK_MENU));
+    modifiers.set(Modifiers::SUPER, down(VK_LWIN) || down(VK_RWIN));
+    modifiers
 }
 
-fn is_terminal_window(source: super::SelectionWindow) -> bool {
+pub(crate) fn copy_modifier_down() -> bool {
+    !copy_modifiers().is_empty()
+}
+
+fn window_class(source: super::SelectionWindow) -> String {
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
     let mut class = [0u16; 128];
     let size = unsafe { GetClassNameW(HWND(source.window as *mut _), &mut class) };
+    String::from_utf16_lossy(&class[..size as usize])
+}
+
+pub(crate) fn windows_terminal_focused() -> bool {
+    get_selection_window()
+        .is_some_and(|window| window_class(window) == "CASCADIA_HOSTING_WINDOW_CLASS")
+}
+
+fn is_terminal_window(source: super::SelectionWindow) -> bool {
     matches!(
-        String::from_utf16_lossy(&class[..size as usize]).as_str(),
+        window_class(source).as_str(),
         "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "VirtualConsoleClass" | "mintty"
     )
 }
