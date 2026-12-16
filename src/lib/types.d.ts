@@ -240,6 +240,8 @@ export type OcrLine = {
   width: number;
   height: number;
   angle: number;
+  /** What follows the line in the recognized text: a space or nothing within a row, a line break after it. */
+  separator: string;
 };
 
 /**

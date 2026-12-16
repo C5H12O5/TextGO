@@ -108,10 +108,36 @@ impl ScreenImage {
     }
 }
 
+/// When the stages of a capture finished, logged in one line with its recognition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CaptureTimeline {
+    /// Captured image size in pixels.
+    pub size: (u32, u32),
+    /// Time from the shortcut to the screen grab, and to the overlay being shown (on macOS,
+    /// handed to the main thread to show).
+    pub grabbed: Duration,
+    pub overlay: Duration,
+    /// When the selection was released, and how long after it the PNG was ready and the pin
+    /// reported it had painted the image (`None` if it never did).
+    pub released: Instant,
+    pub encoded: Duration,
+    pub painted: Option<Duration>,
+}
+
+/// A pinned capture's PNG image and how it was taken.
+#[derive(Clone)]
+pub(crate) struct CapturedImage {
+    pub png: Arc<Vec<u8>>,
+    pub timeline: CaptureTimeline,
+}
+
 /// An OCR shortcut waiting for the user to select a region.
 struct CaptureSession {
     shortcut: String,
     app_id: String,
+    // time from the shortcut to the screen grab and to the overlay being shown
+    grabbed: Duration,
+    overlay: Duration,
     // physical position and scale factor of the monitor covered by the overlay
     monitor_position: PhysicalPosition<i32>,
     scale_factor: f64,
@@ -147,8 +173,8 @@ impl CaptureSession {
 // active selection session (at most one at a time)
 static CAPTURE_SESSION: Mutex<Option<CaptureSession>> = Mutex::new(None);
 
-// PNG image of the pinned capture and its id, read by the pin window and the OCR engines
-static CAPTURED_IMAGE: Mutex<Option<(u64, Arc<Vec<u8>>)>> = Mutex::new(None);
+// image of the pinned capture and its id, read by the pin window and the OCR engines
+static CAPTURED_IMAGE: Mutex<Option<(u64, CapturedImage)>> = Mutex::new(None);
 
 // identifies captures so late OCR results never land on a newer pin
 static CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
@@ -278,6 +304,7 @@ pub fn start_capture(
         return Ok(());
     }
 
+    let pressed = Instant::now();
     let window = app
         .get_webview_window(CAPTURE_WINDOW)
         .ok_or("Capture window not found")?;
@@ -330,7 +357,6 @@ pub fn start_capture(
 
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let started = Instant::now();
         if hid_window {
             // keep the closed pin and toolbar out of the screen grab
             tokio::time::sleep(Duration::from_millis(WINDOW_HIDE_DELAY_MS)).await;
@@ -341,7 +367,7 @@ pub fn start_capture(
         .await
         .map_err(|e| AppError::from(e.to_string()))
         .and_then(|result| result);
-        debug!("Screen grabbed for OCR in {:?}", started.elapsed());
+        let grabbed = pressed.elapsed();
 
         let mut current = match CAPTURE_SESSION.lock() {
             Ok(current) => current,
@@ -369,6 +395,8 @@ pub fn start_capture(
         *current = Some(CaptureSession {
             shortcut,
             app_id,
+            grabbed,
+            overlay: Duration::ZERO,
             monitor_position,
             scale_factor,
             focus,
@@ -380,6 +408,9 @@ pub fn start_capture(
         });
         // window calls only queue work for the main thread, so holding the lock is safe
         let shown = show_capture_window(&app, monitor_position, monitor_size, scale_factor);
+        if let Some(session) = current.as_mut() {
+            session.overlay = pressed.elapsed();
+        }
         drop(current);
         if let Err(error) = shown {
             abort_capture(&app);
@@ -573,36 +604,50 @@ async fn pin_selection(
     session: CaptureSession,
     selection: (f64, f64, f64, f64),
 ) -> Result<(), AppError> {
-    let started = Instant::now();
+    let released = Instant::now();
     let (x, y, width, height) = selection;
     let region = session.region(x, y, width, height);
     let CaptureSession {
         shortcut,
         app_id,
+        grabbed,
+        overlay,
         focus,
         screen,
         ..
     } = session;
-    let image = tauri::async_runtime::spawn_blocking(move || {
+    let (png, size) = tauri::async_runtime::spawn_blocking(move || {
         let (width, height, rgba) = screen.crop_rgba(selection);
-        encode_png(width, height, &rgba, screen.icc_profile.as_deref())
+        let png = encode_png(width, height, &rgba, screen.icc_profile.as_deref())?;
+        Ok::<_, AppError>((png, (width, height)))
     })
     .await
     .map_err(|e| e.to_string())??;
+    let timeline = CaptureTimeline {
+        size,
+        grabbed,
+        overlay,
+        released,
+        encoded: released.elapsed(),
+        painted: None,
+    };
     let capture_id = CAPTURE_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    *CAPTURED_IMAGE.lock()? = Some((capture_id, Arc::new(image)));
+    let png = Arc::new(png);
+    *CAPTURED_IMAGE.lock()? = Some((capture_id, CapturedImage { png, timeline }));
 
     // show the pin below the overlay and wait until it has painted the image
     let (ready, painted) = tokio::sync::oneshot::channel();
     *PIN_READY.lock()? = Some((capture_id, ready));
     show_pin(app, capture_id, region, focus, app_id.clone())?;
-    if tokio::time::timeout(Duration::from_millis(PIN_READY_TIMEOUT_MS), painted)
-        .await
-        .is_err()
-    {
+    let painted = tokio::time::timeout(Duration::from_millis(PIN_READY_TIMEOUT_MS), painted).await;
+    if painted.is_err() {
         debug!("Pin did not report its image within {PIN_READY_TIMEOUT_MS} ms");
     }
-    debug!("Capture pinned in {:?}", started.elapsed());
+    if let Some((id, captured)) = CAPTURED_IMAGE.lock()?.as_mut() {
+        if *id == capture_id && matches!(painted, Ok(Ok(()))) {
+            captured.timeline.painted = Some(released.elapsed());
+        }
+    }
 
     // the user may already have closed the pin while waiting
     if !is_current_pin(capture_id) {
@@ -632,9 +677,9 @@ pub fn pin_image_ready(capture_id: u64) -> Result<(), AppError> {
 }
 
 /// Get the image of a pinned capture, refusing one that has been closed or replaced.
-pub fn captured_image(capture_id: u64) -> Result<Arc<Vec<u8>>, AppError> {
+pub(crate) fn captured_image(capture_id: u64) -> Result<CapturedImage, AppError> {
     match CAPTURED_IMAGE.lock()?.as_ref() {
-        Some((id, image)) if *id == capture_id => Ok(image.clone()),
+        Some((id, captured)) if *id == capture_id => Ok(captured.clone()),
         _ => Err("This screenshot is no longer pinned".into()),
     }
 }
@@ -650,7 +695,7 @@ pub fn clear_captured_image() {
 #[tauri::command]
 pub fn get_captured_image(capture_id: u64) -> Result<tauri::ipc::Response, AppError> {
     Ok(tauri::ipc::Response::new(
-        captured_image(capture_id)?.to_vec(),
+        captured_image(capture_id)?.png.to_vec(),
     ))
 }
 

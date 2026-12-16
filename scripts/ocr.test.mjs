@@ -756,3 +756,128 @@ test('text that would be hard to read on its sampled background falls back to bl
   assert.equal(pickLineColors(new Uint8ClampedArray(0), 0, 0), null);
   assert.equal(pickLineColors(new Uint8ClampedArray(8), 4, 4), null);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Pin page: annotation history
+// ---------------------------------------------------------------------------------------------
+
+const historyCommand = runInContext(
+  transpile(`${functionNamed(pinSource, 'historyCommand')}\nhistoryCommand`),
+  createContext({})
+);
+const keyPress = (key, modifiers = {}) => ({ key, metaKey: false, ctrlKey: false, shiftKey: false, ...modifiers });
+
+test('Cmd/Ctrl+Z undoes, while Cmd/Ctrl+Shift+Z and Ctrl+Y redo instead of undoing again', () => {
+  for (const modifier of ['metaKey', 'ctrlKey']) {
+    assert.equal(historyCommand(keyPress('z', { [modifier]: true })), 'undo');
+    // with Shift held the key may be reported in either case
+    assert.equal(historyCommand(keyPress('Z', { [modifier]: true, shiftKey: true })), 'redo');
+    assert.equal(historyCommand(keyPress('z', { [modifier]: true, shiftKey: true })), 'redo');
+  }
+  assert.equal(historyCommand(keyPress('y', { ctrlKey: true })), 'redo');
+  // Cmd+Y is not redo on macOS, and keys without a modifier are left alone
+  assert.equal(historyCommand(keyPress('y', { metaKey: true })), null);
+  assert.equal(historyCommand(keyPress('z')), null);
+  assert.equal(historyCommand(keyPress('c', { metaKey: true })), null);
+});
+
+// the real undo, redo and pointer release of the pin page, drawing rectangles named by their color
+function pinHistoryFixture() {
+  const context = createContext({ reports: [] });
+  runInContext(
+    transpile(`
+      let shapes = [];
+      let undone = [];
+      let drawing = null;
+      let drag = null;
+      let dragPointer = null;
+      function reportAnnotations() {
+        reports.push(shapes.length);
+      }
+      ${functionNamed(pinSource, 'isVisibleShape')}
+      ${functionNamed(pinSource, 'undo')}
+      ${functionNamed(pinSource, 'redo')}
+      ${functionNamed(pinSource, 'handlePointerUp')}
+      globalThis.pin = {
+        draw(color) {
+          drawing = { tool: 'rectangle', color, width: 2, points: [{ x: 0, y: 0 }, { x: 10, y: 10 }] };
+          handlePointerUp();
+        },
+        undo,
+        redo,
+        shapes: () => shapes.map((shape) => shape.color)
+      };`),
+    context
+  );
+  return context;
+}
+
+test('redo brings back undone annotations in order until a new one is drawn', () => {
+  const { pin, reports } = pinHistoryFixture();
+  pin.draw('a');
+  pin.draw('b');
+  pin.draw('c');
+  pin.undo();
+  pin.undo();
+  assert.deepEqual(plain(pin.shapes()), ['a']);
+  pin.redo();
+  assert.deepEqual(plain(pin.shapes()), ['a', 'b']);
+  // a new annotation drops what was left to redo
+  pin.draw('d');
+  pin.redo();
+  assert.deepEqual(plain(pin.shapes()), ['a', 'b', 'd']);
+  for (let i = 0; i < 4; i++) pin.undo();
+  assert.deepEqual(plain(pin.shapes()), []);
+  for (let i = 0; i < 4; i++) pin.redo();
+  assert.deepEqual(plain(pin.shapes()), ['a', 'b', 'd']);
+  // the toolbar's undo button follows every change, and only changes
+  assert.deepEqual(reports, [1, 2, 3, 2, 1, 2, 3, 2, 1, 0, 1, 2, 3]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Pin page: copied selections join lines the way the recognized text does
+// ---------------------------------------------------------------------------------------------
+
+const pinText = runInContext(
+  transpile(
+    `${functionNamed(pinSource, 'shownLines')}\n${functionNamed(pinSource, 'joinSelectedLines')}\n({ shownLines, joinSelectedLines })`
+  ),
+  createContext({})
+);
+const ocrLine = (text, separator, size = 10) => ({ text, x: 0, y: 0, width: size, height: size, angle: 0, separator });
+
+test('a selection across fragments of one row keeps the space or no space the full text has', () => {
+  // "用户名：张三 Status: Active\n截图识字" as the engine split it
+  const separators = [' ', '\n', '', ''];
+  const select = (...parts) => pinText.joinSelectedLines(parts, separators);
+  assert.equal(
+    select({ index: 0, text: '张三' }, { index: 1, text: 'Status' }),
+    '张三 Status',
+    'fragments of a row are no longer split onto separate lines'
+  );
+  assert.equal(select({ index: 1, text: 'Active' }, { index: 2, text: '截图' }), 'Active\n截图');
+  assert.equal(select({ index: 2, text: '截图' }, { index: 3, text: '识字' }), '截图识字');
+  assert.equal(select({ index: 1, text: 'Status: Active' }), 'Status: Active');
+  // a line left out between two selected parts still ends its row
+  assert.equal(select({ index: 0, text: 'A' }, { index: 2, text: 'B' }), 'A\nB');
+});
+
+test('lines the text layer cannot show hand their line break to the line before them', () => {
+  const shown = pinText.shownLines([
+    ocrLine('left', ' '),
+    ocrLine('  ', '\n'),
+    ocrLine('next', ' '),
+    ocrLine('flat', '\n', 0),
+    ocrLine('last', '')
+  ]);
+  assert.deepEqual(
+    plain(shown).map(({ text, separator }) => [text, separator]),
+    [
+      ['left', '\n'],
+      ['next', '\n'],
+      ['last', '']
+    ]
+  );
+  // nothing before a left-out first line to take its break
+  assert.deepEqual(plain(pinText.shownLines([ocrLine('', '\n'), ocrLine('only', '')])).length, 1);
+});

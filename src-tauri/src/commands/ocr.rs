@@ -1,10 +1,11 @@
-use super::capture::captured_image;
+use super::capture::{captured_image, CaptureTimeline};
 use super::tray::localized_message;
 use crate::error::AppError;
 use log::{debug, warn};
 use serde::Serialize;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 // small image of text; recognizing it once makes an engine load its models
@@ -39,6 +40,9 @@ pub struct OcrLine {
     pub width: f64,
     pub height: f64,
     pub angle: f64,
+    /// What follows the line in the recognized text: a space or nothing between fragments of
+    /// a row, a line break at the end of one, and nothing after the last line
+    pub separator: String,
 }
 
 impl OcrLine {
@@ -52,6 +56,7 @@ impl OcrLine {
             width,
             height,
             angle: 0.0,
+            separator: String::new(),
         }
     }
 
@@ -71,6 +76,7 @@ impl OcrLine {
             height,
             // ignore the jitter of nearly horizontal detection boxes
             angle: if angle.abs() < 1.0 { 0.0 } else { angle },
+            separator: String::new(),
         }
     }
 }
@@ -83,29 +89,40 @@ pub struct OcrResult {
 }
 
 impl OcrResult {
-    /// Build a result from lines the engine already put in reading order, one per row.
-    fn from_lines(lines: Vec<OcrLine>) -> Self {
+    /// Build a result from lines in reading order, the text being each line and its separator.
+    fn from_separated(lines: Vec<OcrLine>) -> Self {
         let text = lines
             .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+            .flat_map(|line| [line.text.as_str(), line.separator.as_str()])
+            .collect();
         Self { text, lines }
+    }
+
+    /// Build a result from lines the engine already put in reading order, one per row.
+    fn from_lines(mut lines: Vec<OcrLine>) -> Self {
+        let rows = lines.len();
+        for line in lines.iter_mut().take(rows.saturating_sub(1)) {
+            line.separator = "\n".into();
+        }
+        Self::from_separated(lines)
     }
 
     /// Build a result from rows of text fragments in reading order.
     ///
     /// Fragments of a row are joined on one line of text, and rows are separated by newlines.
     fn from_rows(rows: Vec<Vec<OcrLine>>) -> Self {
-        let text = rows
-            .iter()
-            .map(|row| join_row(row))
-            .collect::<Vec<_>>()
-            .join("\n");
-        Self {
-            text,
-            lines: rows.into_iter().flatten().collect(),
+        let count = rows.len();
+        let mut lines = Vec::new();
+        for (index, mut row) in rows.into_iter().enumerate() {
+            separate_row(&mut row);
+            if index + 1 < count {
+                if let Some(last) = row.last_mut() {
+                    last.separator = "\n".into();
+                }
+            }
+            lines.extend(row);
         }
+        Self::from_separated(lines)
     }
 }
 
@@ -151,25 +168,26 @@ fn continues_row(row: &[OcrLine], line: &OcrLine) -> bool {
     })
 }
 
-/// Join the fragments of a row, separated by a space unless CJK characters meet across a
-/// narrow gap, where the engine split text that was written without one.
-fn join_row(row: &[OcrLine]) -> String {
-    let mut text = String::new();
-    let mut previous: Option<&OcrLine> = None;
-    for line in row.iter().filter(|line| !line.text.is_empty()) {
+/// Separate the fragments of a row by a space, unless CJK characters meet across a narrow gap,
+/// where the engine split text that was written without one. Empty fragments are passed over.
+fn separate_row(row: &mut [OcrLine]) {
+    let mut previous: Option<usize> = None;
+    for index in 0..row.len() {
+        if row[index].text.is_empty() {
+            continue;
+        }
         if let Some(previous) = previous {
+            let (before, after) = row.split_at_mut(index);
+            let (previous, line) = (&mut before[previous], &after[0]);
             let gap = line.x - (previous.x + previous.width);
             let narrow = gap < previous.height.min(line.height) * 0.5;
-            let cjk = text.chars().last().is_some_and(is_cjk)
+            let cjk = previous.text.chars().last().is_some_and(is_cjk)
                 && line.text.chars().next().is_some_and(is_cjk);
-            if !(narrow && cjk) {
-                text.push(' ');
-            }
+            let separator = if narrow && cjk { "" } else { " " };
+            previous.separator = separator.to_string();
         }
-        text.push_str(&line.text);
-        previous = Some(line);
+        previous = Some(index);
     }
-    text
 }
 
 /// Whether a character belongs to a script written without spaces between words.
@@ -182,6 +200,74 @@ fn is_cjk(c: char) -> bool {
         | '\u{F900}'..='\u{FAFF}' // CJK compatibility ideographs
         | '\u{FF00}'..='\u{FF9F}' // full-width forms and half-width kana
         | '\u{FFE0}'..='\u{FFEF}' // full-width symbols
+    )
+}
+
+/// How long each step of one recognition took, in order, for the capture timeline log.
+#[derive(Default)]
+pub(crate) struct Stages(Vec<(&'static str, Duration)>);
+
+impl Stages {
+    /// Run a step and record how long it took.
+    fn time<T>(&mut self, name: &'static str, step: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let output = step();
+        self.push(name, started.elapsed());
+        output
+    }
+
+    fn push(&mut self, name: &'static str, duration: Duration) {
+        self.0.push((name, duration));
+    }
+}
+
+impl fmt::Display for Stages {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("-");
+        }
+        for (index, (name, duration)) in self.0.iter().enumerate() {
+            let separator = if index > 0 { ", " } else { "" };
+            write!(f, "{separator}{name} {}", ms(*duration))?;
+        }
+        Ok(())
+    }
+}
+
+/// Whole milliseconds, which is precise enough for a capture's stages.
+fn ms(duration: Duration) -> String {
+    format!("{}ms", duration.as_millis())
+}
+
+/// One log line following a capture from its shortcut to its recognized text.
+///
+/// Stages before the release are timed from the shortcut, later ones from the release, so the
+/// line shows both how fast the overlay appeared and how long the user waited for text.
+fn describe_capture(
+    capture_id: u64,
+    timeline: &CaptureTimeline,
+    (requested, finished): (Instant, Instant),
+    engine: &str,
+    stages: &Stages,
+    result: &Result<OcrResult, AppError>,
+) -> String {
+    let (width, height) = timeline.size;
+    let since_release = |instant: Instant| ms(instant.saturating_duration_since(timeline.released));
+    let painted = timeline
+        .painted
+        .map_or_else(|| "not reported".to_string(), ms);
+    let outcome = match result {
+        Ok(result) => format!("{} lines", result.lines.len()),
+        Err(_) => "failed".to_string(),
+    };
+    format!(
+        "Capture {capture_id} ({width}x{height}): grab {}, overlay {} | after release: PNG {}, \
+         pin {painted}, OCR requested {}, done {} | {engine}: {stages} -> {outcome}",
+        ms(timeline.grabbed),
+        ms(timeline.overlay),
+        ms(timeline.encoded),
+        since_release(requested),
+        since_release(finished),
     )
 }
 
@@ -198,15 +284,22 @@ pub async fn recognize_captured_image(
     capture_id: u64,
     language: Option<String>,
 ) -> Result<OcrResult, AppError> {
-    let image = captured_image(capture_id)?;
+    let requested = Instant::now();
+    let captured = captured_image(capture_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let started = Instant::now();
+        let image = captured.png.as_slice();
+        let mut stages = Stages::default();
         let result = match engine.as_str() {
-            "system" => recognize_system(&image, language.as_deref()),
-            "paddle_builtin" => builtin::recognize(&image),
+            "system" => recognize_system(image, language.as_deref(), &mut stages),
+            "paddle_builtin" => builtin::recognize_in_stages(image, &mut stages),
             other => Err(format!("Unsupported OCR engine: {}", other).into()),
         };
-        debug!("Recognized with {} OCR in {:?}", engine, started.elapsed());
+        let times = (requested, Instant::now());
+        let timeline = &captured.timeline;
+        debug!(
+            "{}",
+            describe_capture(capture_id, timeline, times, &engine, &stages, &result)
+        );
         result
     })
     .await
@@ -256,7 +349,7 @@ pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
     let result = if builtin {
         builtin::recognize(WARM_UP_IMAGE)
     } else {
-        recognize_system(WARM_UP_IMAGE, language)
+        recognize_system(WARM_UP_IMAGE, language, &mut Stages::default())
     };
     match result {
         Ok(_) => debug!("Warmed up {} OCR in {:?}", engine, started.elapsed()),
@@ -268,17 +361,21 @@ pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
     }
 }
 
-/// Recognize text with the operating system's OCR engine.
-fn recognize_system(image: &[u8], language: Option<&str>) -> Result<OcrResult, AppError> {
+/// Recognize text with the operating system's OCR engine, recording its steps in `stages`.
+fn recognize_system(
+    image: &[u8],
+    language: Option<&str>,
+    stages: &mut Stages,
+) -> Result<OcrResult, AppError> {
     #[cfg(target_os = "macos")]
     {
         // Vision detects the language among the ones it supports
         let _ = language;
-        vision::recognize(image)
+        stages.time("vision", || vision::recognize(image))
     }
     #[cfg(target_os = "windows")]
     {
-        winrt::recognize(image, language)
+        winrt::recognize(image, language, stages)
     }
 }
 
@@ -318,14 +415,14 @@ fn join_words<S: AsRef<str>>(words: &[S]) -> String {
 ///
 /// Inference uses pure-Rust tract, so it needs no native runtime on any platform.
 mod builtin {
-    use super::{OcrLine, OcrResult, BUILTIN_WARMED};
+    use super::{OcrLine, OcrResult, Stages, BUILTIN_WARMED};
     use crate::error::AppError;
     use image::{DynamicImage, Rgb, RgbImage};
     use log::debug;
-    use pure_onnx_ocr::{DetLimitType, OcrEngine, OcrEngineBuilder};
+    use pure_onnx_ocr::{DetLimitType, OcrEngine, OcrEngineBuilder, StageTimings};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     // models and their PaddleOCR configs (the recognition config holds the dictionary)
     const DET_MODEL: &[u8] = include_bytes!("../../models/pp-ocrv6-tiny/det.onnx");
@@ -339,6 +436,20 @@ mod builtin {
     // more with no faster recognition
     const DET_PLAN_CACHE: usize = 2;
     const REC_PLAN_CACHE: usize = 8;
+
+    // most threads the engine's own pool runs the models on; in `engine_settings_benchmark` on a
+    // 4-core Intel Mac, 4 threads recognized new captures about 1.6 times as fast as one (twice
+    // as fast once their plans were compiled) at the same peak memory, and 8 added nothing
+    const MAX_INFERENCE_THREADS: usize = 4;
+
+    // text lines recognized in one batch; larger batches were slower at every thread count
+    const REC_BATCH_SIZE: usize = 1;
+
+    fn inference_threads() -> usize {
+        std::thread::available_parallelism()
+            .map_or(1, |threads| threads.get())
+            .min(MAX_INFERENCE_THREADS)
+    }
 
     // the engine and its plans take 100-200 MB, so it is released when OCR has not been used
     // for a while; starting a capture loads it again while the user selects a region
@@ -362,6 +473,10 @@ mod builtin {
     static LAST_USE: AtomicU64 = AtomicU64::new(0);
 
     fn build_engine() -> Result<OcrEngine, AppError> {
+        build_engine_with(inference_threads(), REC_BATCH_SIZE)
+    }
+
+    fn build_engine_with(threads: usize, batch_size: usize) -> Result<OcrEngine, AppError> {
         OcrEngineBuilder::new()
             .det_model_bytes(DET_MODEL)
             .det_config_yaml(DET_CONFIG)
@@ -370,6 +485,8 @@ mod builtin {
             .det_limit_type(DetLimitType::Max)
             .det_limit_side_len(DET_LIMIT)
             .plan_cache_capacity(DET_PLAN_CACHE, REC_PLAN_CACHE)
+            .inference_threads(threads)
+            .rec_batch_size(batch_size)
             .build()
             .map_err(|e| format!("Failed to load built-in PaddleOCR: {}", e).into())
     }
@@ -463,9 +580,20 @@ mod builtin {
         });
     }
 
+    /// Total time of a detection or recognition stage.
+    fn stage_total(stage: &StageTimings) -> Duration {
+        stage.preprocess + stage.inference + stage.postprocess
+    }
+
     /// Recognize text with the built-in PaddleOCR engine.
     pub fn recognize(image: &[u8]) -> Result<OcrResult, AppError> {
-        let padded = pad(image)?;
+        recognize_in_stages(image, &mut Stages::default())
+    }
+
+    /// Recognize text with the built-in PaddleOCR engine, recording its steps in `stages`.
+    pub fn recognize_in_stages(image: &[u8], stages: &mut Stages) -> Result<OcrResult, AppError> {
+        let padded = stages.time("prepare", || pad(image))?;
+        let waiting = Instant::now();
         let mut engine = ENGINE.lock().unwrap_or_else(|poisoned| {
             // a panic inside the models left the engine in an unknown state; load it again
             ENGINE.clear_poison();
@@ -473,19 +601,26 @@ mod builtin {
             *engine = None;
             engine
         });
-        if engine.is_none() {
-            *engine = Some(build_engine()?);
+        // another recognition, such as a warm-up, was still using the engine
+        if waiting.elapsed() >= Duration::from_millis(1) {
+            stages.push("wait", waiting.elapsed());
         }
-        let results = engine
+        if engine.is_none() {
+            *engine = Some(stages.time("load", build_engine)?);
+        }
+        let run = engine
             .as_ref()
             .ok_or("Built-in PaddleOCR is not loaded")?
-            .run_from_image(&padded.image);
+            .run_with_metrics_from_image(&padded.image);
         // scheduled while the engine is still locked, so the release cannot slip in before
         schedule_idle_release();
         drop(engine);
-        let results = results.map_err(|e| format!("Built-in PaddleOCR failed: {}", e))?;
+        let run = run.map_err(|e| format!("Built-in PaddleOCR failed: {}", e))?;
+        stages.push("detect", stage_total(&run.timings.detection));
+        stages.push("recognize", stage_total(&run.timings.recognition));
 
-        let lines: Vec<OcrLine> = results
+        let lines: Vec<OcrLine> = run
+            .results
             .into_iter()
             .filter(|result| !result.text.trim().is_empty())
             .filter_map(|result| {
@@ -516,6 +651,8 @@ mod builtin {
 
     #[cfg(test)]
     mod tests {
+        use std::time::{Duration, Instant};
+
         #[test]
         fn bundled_models_recognize_lines_with_positions() {
             // 640x200 image with three lines of 14pt text at about 2x scale
@@ -617,6 +754,107 @@ mod builtin {
                 wide.text,
                 alone.text
             );
+        }
+
+        /// Captures of typical sizes built from the warm-up text, with their names.
+        fn benchmark_captures() -> Vec<(&'static str, Vec<u8>)> {
+            let encode = |image: &image::RgbImage| {
+                let mut png = Vec::new();
+                image
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .unwrap();
+                png
+            };
+            let text = image::load_from_memory(super::super::WARM_UP_IMAGE)
+                .unwrap()
+                .into_rgb8();
+            let (width, height) = text.dimensions();
+            let background = super::border_color(&text);
+            // copies of the three lines of text, `columns` across and `rows` down
+            let tiled = |canvas: (u32, u32), columns: u32, rows: u32| {
+                let mut capture = image::RgbImage::from_pixel(canvas.0, canvas.1, background);
+                for row in 0..rows {
+                    for column in 0..columns {
+                        let (x, y) = (column * width, row * height);
+                        image::imageops::replace(&mut capture, &text, x.into(), y.into());
+                    }
+                }
+                capture
+            };
+            let small = image::imageops::resize(
+                &text,
+                width / 2,
+                height / 2,
+                image::imageops::FilterType::Triangle,
+            );
+            let mut strip = image::RgbImage::from_pixel(5088, 688, background);
+            image::imageops::replace(&mut strip, &small, 40, 260);
+            vec![
+                ("3 small lines", encode(&small)),
+                ("3 lines", encode(&tiled((700, 240), 1, 1))),
+                ("18 lines", encode(&tiled((1280, 600), 2, 3))),
+                ("45 lines, 1080p", encode(&tiled((1920, 1080), 3, 5))),
+                ("3 lines, 5K strip", encode(&strip)),
+            ]
+        }
+
+        /// Time engine settings on captures of typical sizes.
+        ///
+        /// `cargo test --release --manifest-path src-tauri/Cargo.toml --lib
+        /// engine_settings_benchmark -- --ignored --nocapture`; `OCR_BENCH=2x4,4x8` limits the run
+        /// to those threads x batch size pairs, such as one per process to compare memory.
+        ///
+        /// Each capture is first recognized once, which compiles plans for its size as a new
+        /// capture would, then three more times for the median with those plans cached.
+        #[test]
+        #[ignore = "benchmark; run on demand"]
+        fn engine_settings_benchmark() {
+            let settings: Vec<(usize, usize)> = match std::env::var("OCR_BENCH") {
+                Ok(list) => list
+                    .split(',')
+                    .filter_map(|pair| {
+                        let (threads, batch) = pair.trim().split_once('x')?;
+                        Some((threads.parse().ok()?, batch.parse().ok()?))
+                    })
+                    .collect(),
+                Err(_) => [1, 2, 4, 8]
+                    .into_iter()
+                    .flat_map(|threads| [1, 4, 8].map(|batch| (threads, batch)))
+                    .collect(),
+            };
+            let captures = benchmark_captures();
+            let ms = |duration: Duration| duration.as_millis();
+            for (threads, batch) in settings {
+                let engine = super::build_engine_with(threads, batch).unwrap();
+                let run = |png: &[u8]| {
+                    let padded = super::pad(png).unwrap();
+                    let started = Instant::now();
+                    let lines = engine.run_from_image(&padded.image).unwrap().len();
+                    (started.elapsed(), lines)
+                };
+                // the app warms the engine up the same way
+                run(super::super::WARM_UP_IMAGE);
+                let (mut first_total, mut repeat_total) = (Duration::ZERO, Duration::ZERO);
+                let mut cells = Vec::new();
+                for (name, png) in &captures {
+                    let (first, lines) = run(png);
+                    let mut repeats: Vec<Duration> = (0..3).map(|_| run(png).0).collect();
+                    repeats.sort();
+                    first_total += first;
+                    repeat_total += repeats[1];
+                    cells.push(format!(
+                        "{name}: {}/{} ms ({lines})",
+                        ms(first),
+                        ms(repeats[1])
+                    ));
+                }
+                println!(
+                    "{threads} threads, batch {batch}: first/repeat {}/{} ms | {}",
+                    ms(first_total),
+                    ms(repeat_total),
+                    cells.join(" | ")
+                );
+            }
         }
 
         #[test]
@@ -781,7 +1019,7 @@ mod vision {
 
 #[cfg(target_os = "windows")]
 mod winrt {
-    use super::{join_words, OcrLanguage, OcrLine, OcrResult, WINDOWS_OCR_UNAVAILABLE};
+    use super::{join_words, OcrLanguage, OcrLine, OcrResult, Stages, WINDOWS_OCR_UNAVAILABLE};
     use crate::error::AppError;
     use log::warn;
     use windows::core::HSTRING;
@@ -872,10 +1110,14 @@ mod winrt {
             .map_err(|_| WINDOWS_OCR_UNAVAILABLE.into())
     }
 
-    /// Recognize text with Windows.Media.Ocr in the chosen language.
-    pub fn recognize(image: &[u8], language: Option<&str>) -> Result<OcrResult, AppError> {
+    /// Recognize text with Windows.Media.Ocr in the chosen language, recording its steps in `stages`.
+    pub fn recognize(
+        image: &[u8],
+        language: Option<&str>,
+        stages: &mut Stages,
+    ) -> Result<OcrResult, AppError> {
         let _com = ComGuard::new();
-        let (width, height, pixels) = decode_bgra(image)?;
+        let (width, height, pixels) = stages.time("decode", || decode_bgra(image))?;
 
         // Windows OCR rejects larger images, so oversized captures are read at a reduced size
         // and the boxes are scaled back; resizing treats the BGRA channels like RGBA ones
@@ -907,9 +1149,12 @@ mod winrt {
             bitmap_height as i32,
         )
         .map_err(|e| e.to_string())?;
-        let result = engine
-            .RecognizeAsync(&bitmap)
-            .and_then(|operation| operation.join())
+        let result = stages
+            .time("recognize", || {
+                engine
+                    .RecognizeAsync(&bitmap)
+                    .and_then(|operation| operation.join())
+            })
             .map_err(|e| e.to_string())?;
 
         let mut lines = Vec::new();
@@ -974,6 +1219,90 @@ mod tests {
         result.lines.iter().map(|line| line.text.as_str()).collect()
     }
 
+    fn separators(result: &OcrResult) -> Vec<&str> {
+        result
+            .lines
+            .iter()
+            .map(|line| line.separator.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_capture_is_logged_in_one_line_from_shortcut_to_text() {
+        let millis = Duration::from_millis;
+        let released = Instant::now();
+        let mut timeline = CaptureTimeline {
+            size: (1240, 470),
+            grabbed: millis(42),
+            overlay: millis(61),
+            released,
+            encoded: millis(9),
+            painted: Some(millis(85)),
+        };
+        let mut stages = Stages::default();
+        stages.push("prepare", millis(6));
+        stages.push("detect", millis(210));
+        stages.push("recognize", Duration::from_micros(205_900));
+        let lines = vec![
+            fragment("first", 0.0, 0.0, 100.0, 20.0),
+            fragment("second", 0.0, 30.0, 100.0, 20.0),
+        ];
+        let times = (released + millis(160), released + millis(590));
+        assert_eq!(
+            describe_capture(
+                7,
+                &timeline,
+                times,
+                "paddle_builtin",
+                &stages,
+                &Ok(OcrResult::from_lines(lines))
+            ),
+            "Capture 7 (1240x470): grab 42ms, overlay 61ms | after release: PNG 9ms, pin 85ms, \
+             OCR requested 160ms, done 590ms | paddle_builtin: prepare 6ms, detect 210ms, \
+             recognize 205ms -> 2 lines"
+        );
+
+        timeline.painted = None;
+        let failed: Result<OcrResult, AppError> = Err("Unsupported OCR engine: other".into());
+        let line = describe_capture(8, &timeline, times, "other", &Stages::default(), &failed);
+        assert!(
+            line.ends_with(
+                "pin not reported, OCR requested 160ms, done 590ms | other: - -> failed"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn text_is_each_line_followed_by_its_separator() {
+        let lines = OcrResult::from_lines(vec![
+            fragment("first", 0.0, 0.0, 100.0, 20.0),
+            fragment("second", 0.0, 30.0, 100.0, 20.0),
+        ]);
+        assert_eq!(separators(&lines), ["\n", ""]);
+        assert_eq!(lines.text, "first\nsecond");
+        assert_eq!(OcrResult::from_lines(Vec::new()).text, "");
+
+        // an empty fragment is passed over within its row but still ends the row
+        let rows = OcrResult::from_rows(vec![
+            vec![
+                fragment("left", 0.0, 0.0, 80.0, 40.0),
+                fragment("", 100.0, 0.0, 10.0, 40.0),
+                fragment("right", 200.0, 0.0, 80.0, 40.0),
+                fragment("", 300.0, 0.0, 10.0, 40.0),
+            ],
+            vec![fragment("next", 0.0, 60.0, 80.0, 40.0)],
+        ]);
+        assert_eq!(separators(&rows), [" ", "", "", "\n", ""]);
+        assert_eq!(rows.text, "left right\nnext");
+        let joined: String = rows
+            .lines
+            .iter()
+            .map(|line| format!("{}{}", line.text, line.separator))
+            .collect();
+        assert_eq!(joined, rows.text);
+    }
+
     #[test]
     fn fragments_of_a_row_read_left_to_right_on_one_line() {
         // the right fragment starts a few pixels higher, so the detector traced it first
@@ -986,6 +1315,7 @@ mod tests {
             texts(&result),
             ["用户名：张三", "Status: Active", "Next row"]
         );
+        assert_eq!(separators(&result), [" ", "\n", ""]);
         assert_eq!(result.text, "用户名：张三 Status: Active\nNext row");
     }
 
@@ -1038,6 +1368,7 @@ mod tests {
             fragment("识字", 85.0, 0.0, 80.0, 40.0),
         ]));
         assert_eq!(narrow.text, "截图识字");
+        assert_eq!(separators(&narrow), ["", ""]);
 
         // menu items and other CJK words set apart keep a space
         let wide = OcrResult::from_rows(reading_order(vec![

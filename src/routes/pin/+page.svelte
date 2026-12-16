@@ -57,6 +57,8 @@
   // replaced rather than mutated, so long brush strokes are not deeply proxied
   let shapes: Shape[] = $state.raw([]);
   let drawing: Shape | null = $state.raw(null);
+  // annotations taken back by undo, most recent last; drawing a new one clears them
+  let undone: Shape[] = [];
 
   const textVisible = $derived(status === 'done' && naturalWidth > 0 && (tool === null || textPreview));
 
@@ -267,6 +269,48 @@
   });
 
   /**
+   * Leave out lines without text or size, which the text layer cannot show.
+   *
+   * A left-out line that ended a row passes its line break to the line before it, so copied
+   * selections still break where the recognized text does.
+   *
+   * @param recognized - lines in reading order
+   * @returns lines to show
+   */
+  function shownLines(recognized: OcrLine[]): OcrLine[] {
+    const shown: OcrLine[] = [];
+    for (const line of recognized) {
+      if (line.text.trim() && line.width > 0 && line.height > 0) {
+        shown.push(line);
+      } else if (shown.length > 0 && line.separator.includes('\n')) {
+        shown[shown.length - 1] = { ...shown[shown.length - 1], separator: '\n' };
+      }
+    }
+    return shown;
+  }
+
+  /**
+   * Join the selected parts of recognized lines the way the recognized text joins the lines.
+   *
+   * @param parts - selected text of each line, in reading order, with the line's index
+   * @param separators - what follows each line in the recognized text
+   * @returns selected text
+   */
+  function joinSelectedLines(parts: { index: number; text: string }[], separators: string[]): string {
+    return parts
+      .map(({ index, text }, i) => {
+        const next = parts[i + 1];
+        if (!next) {
+          return text;
+        }
+        // a line skipped between two parts may still have ended a row
+        const between = separators.slice(index, next.index);
+        return text + (between.some((separator) => separator.includes('\n')) ? '\n' : (between[0] ?? '\n'));
+      })
+      .join('');
+  }
+
+  /**
    * Apply an OCR result if it belongs to the shown capture.
    *
    * @param payload - result sent by the main window
@@ -286,7 +330,7 @@
       return true;
     }
     text = payload.text ?? '';
-    lines = (payload.lines ?? []).filter((line) => line.text.trim() && line.width > 0 && line.height > 0);
+    lines = shownLines(payload.lines ?? []);
     status = text.trim() ? 'done' : 'empty';
     return true;
   }
@@ -337,6 +381,7 @@
     textPreview = false;
     shapes = [];
     drawing = null;
+    undone = [];
     copied = false;
     notice = null;
     window.getSelection()?.removeAllRanges();
@@ -354,7 +399,7 @@
   }
 
   /**
-   * Get the selected part of the recognized text, keeping one row per line.
+   * Get the selected part of the recognized text, joined the way the whole text is.
    *
    * @returns selected text, or an empty string when nothing in the text layer is selected
    */
@@ -364,7 +409,7 @@
       return '';
     }
     const range = selection.getRangeAt(0);
-    const parts: string[] = [];
+    const parts: { index: number; text: string }[] = [];
     for (const element of textLayer.querySelectorAll<HTMLElement>('[data-ocr-line]')) {
       if (!range.intersectsNode(element)) {
         continue;
@@ -379,10 +424,13 @@
       }
       const value = part.toString();
       if (value) {
-        parts.push(value);
+        parts.push({ index: Number(element.dataset.ocrLine), text: value });
       }
     }
-    return parts.join('\n');
+    return joinSelectedLines(
+      parts,
+      lines.map((line) => line.separator)
+    );
   }
 
   /**
@@ -507,8 +555,26 @@
     }
   }
 
+  /**
+   * Annotation history command of a key press: Cmd/Ctrl+Z undoes, Cmd/Ctrl+Shift+Z and Ctrl+Y redo.
+   *
+   * @param event - key press
+   * @returns the command, or null for any other key
+   */
+  function historyCommand(event: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'shiftKey'>) {
+    if (!event.metaKey && !event.ctrlKey) {
+      return null;
+    }
+    const key = event.key.toLowerCase();
+    if (key === 'z') {
+      return event.shiftKey ? 'redo' : 'undo';
+    }
+    return key === 'y' && event.ctrlKey && !event.shiftKey ? 'redo' : null;
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
     const modifier = event.metaKey || event.ctrlKey;
+    const history = historyCommand(event);
     if (event.key === 'Escape') {
       event.preventDefault();
       const selection = window.getSelection();
@@ -521,9 +587,13 @@
     } else if (modifier && event.key.toLowerCase() === 'c') {
       event.preventDefault();
       copy();
-    } else if (modifier && event.key.toLowerCase() === 'z') {
+    } else if (history) {
       event.preventDefault();
-      undo();
+      if (history === 'undo') {
+        undo();
+      } else {
+        redo();
+      }
     } else if (modifier && event.key.toLowerCase() === 'a' && textLayer && textVisible) {
       // select the recognized text only, not the buttons
       event.preventDefault();
@@ -552,7 +622,19 @@
    */
   function undo() {
     if (shapes.length > 0) {
+      undone = [...undone, shapes[shapes.length - 1]];
       shapes = shapes.slice(0, -1);
+      reportAnnotations();
+    }
+  }
+
+  /**
+   * Bring back the latest annotation removed by undo.
+   */
+  function redo() {
+    if (undone.length > 0) {
+      shapes = [...shapes, undone[undone.length - 1]];
+      undone = undone.slice(0, -1);
       reportAnnotations();
     }
   }
@@ -697,6 +779,7 @@
     if (drawing) {
       if (isVisibleShape(drawing)) {
         shapes = [...shapes, drawing];
+        undone = [];
         reportAnnotations();
       }
       drawing = null;
@@ -917,7 +1000,7 @@
         {@const height = line.height * scaleY}
         {@const colors = lineColors[index]}
         <div
-          data-ocr-line
+          data-ocr-line={index}
           class={[
             'absolute flex cursor-text items-center overflow-visible rounded-[2px] select-text',
             !colors && 'bg-base-100/90 text-base-content'

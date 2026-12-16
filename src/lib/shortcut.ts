@@ -225,6 +225,7 @@ export class Manager {
       if (!isCurrent()) {
         return;
       }
+      const recognized = Date.now();
       const text = result.text;
       if (!text.trim()) {
         await this.sendToPin({ captureId, ...result, notice: 'empty' });
@@ -240,6 +241,10 @@ export class Manager {
       if (!isCurrent()) {
         return;
       }
+      // follows the native capture timeline logged when recognition ended
+      console.debug(
+        `Capture ${captureId}: Quick Mode ${matched ? `runs ${matched.action}` : 'copies the text'} ${Date.now() - recognized} ms after recognition`
+      );
       if (matched) {
         // output of earlier shortcuts must not land after this one's
         const guard = createExecutionGuard();
@@ -381,6 +386,7 @@ export class Manager {
       if (!isCurrent()) {
         return;
       }
+      const recognized = Date.now();
       // the pin ignores results for a capture it no longer shows
       await this.sendToPin({ captureId, ...result });
       const text = result.text;
@@ -397,6 +403,10 @@ export class Manager {
       const rules = rulesList.length > 0 ? await matchAll(text, rulesList, capture.appId) : [];
       if (isCurrent()) {
         await report({ status: 'done', rules, selection: text });
+        // follows the native capture timeline logged when recognition ended
+        console.debug(
+          `Capture ${captureId}: text and ${rules.length} matching actions sent ${Date.now() - recognized} ms after recognition`
+        );
       }
     } catch (error) {
       console.error(`Failed to recognize screenshot: ${error}`);
