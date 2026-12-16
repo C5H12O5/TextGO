@@ -1,3 +1,4 @@
+use super::ocr::{start_recognition, OcrInput, Recognition};
 use super::pin::{dismiss_pin, is_current_pin, is_pin_open, pin_source_app_id, show_pin};
 use super::tray::localized_message;
 use super::window::monitor_at;
@@ -6,6 +7,7 @@ use crate::input::lock_enigo;
 use crate::platform::{self, FocusTarget};
 use crate::SETTINGS_STORE;
 use enigo::Mouse;
+use image::RgbaImage;
 use log::{debug, error};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -84,6 +86,12 @@ pub(crate) struct ScreenImage {
 }
 
 impl ScreenImage {
+    /// Copy a selection in overlay CSS pixels as an opaque RGBA image.
+    fn crop(&self, selection: (f64, f64, f64, f64)) -> Result<RgbaImage, AppError> {
+        let (width, height, rgba) = self.crop_rgba(selection);
+        RgbaImage::from_raw(width, height, rgba).ok_or_else(|| "Invalid captured image".into())
+    }
+
     /// Copy a selection in overlay CSS pixels as tightly packed opaque RGBA.
     fn crop_rgba(&self, (x, y, width, height): (f64, f64, f64, f64)) -> (u32, u32, Vec<u8>) {
         let to_pixel =
@@ -124,11 +132,20 @@ pub(crate) struct CaptureTimeline {
     pub painted: Option<Duration>,
 }
 
-/// A pinned capture's PNG image and how it was taken.
+/// A pinned capture: its pixels, which OCR reads, the PNG the pin shows, and how it was taken.
 #[derive(Clone)]
 pub(crate) struct CapturedImage {
+    pub pixels: Arc<RgbaImage>,
     pub png: Arc<Vec<u8>>,
     pub timeline: CaptureTimeline,
+}
+
+/// The pinned capture, and the recognition started when its selection was released.
+struct Pinned {
+    id: u64,
+    image: CapturedImage,
+    // handed to the first request for the same engine and language; later ones run again
+    recognition: Option<Recognition>,
 }
 
 /// An OCR shortcut waiting for the user to select a region.
@@ -173,8 +190,8 @@ impl CaptureSession {
 // active selection session (at most one at a time)
 static CAPTURE_SESSION: Mutex<Option<CaptureSession>> = Mutex::new(None);
 
-// image of the pinned capture and its id, read by the pin window and the OCR engines
-static CAPTURED_IMAGE: Mutex<Option<(u64, CapturedImage)>> = Mutex::new(None);
+// the pinned capture, read by the pin window and the OCR engines
+static CAPTURED_IMAGE: Mutex<Option<Pinned>> = Mutex::new(None);
 
 // identifies captures so late OCR results never land on a newer pin
 static CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
@@ -423,15 +440,52 @@ pub fn start_capture(
     Ok(())
 }
 
-/// Load the selected OCR engine's models in the background, e.g. while the user selects a region.
-pub fn warm_up_ocr_engine(app: &AppHandle) {
+/// The OCR engine and language chosen in settings, as the main window passes them to
+/// `recognize_captured_image`: `system` unless the built-in engine is chosen, and no language
+/// for the user's profile languages.
+fn ocr_settings(app: &AppHandle) -> (String, Option<String>) {
     let store = app.store(SETTINGS_STORE).ok();
     let setting = |key: &str| {
         let value = store.as_ref()?.get(key)?;
         value.as_str().map(str::to_string)
     };
-    let engine = setting("ocrEngine").unwrap_or_else(|| "system".to_string());
-    let language = setting("ocrLanguage");
+    let engine = match setting("ocrEngine").as_deref() {
+        Some("paddle_builtin") => "paddle_builtin",
+        _ => "system",
+    };
+    let language = setting("ocrLanguage").filter(|language| !language.is_empty());
+    (engine.to_string(), language)
+}
+
+/// Whether the main window recognizes a capture as soon as it is pinned: always for a Quick
+/// Mode shortcut, and with "Recognize on Capture" (on by default) for one in Pin Mode.
+fn recognizes_on_release(app: &AppHandle, shortcut: &str) -> bool {
+    let Ok(store) = app.store(SETTINGS_STORE) else {
+        return false;
+    };
+    recognizes_immediately(
+        store.get("shortcuts").as_ref(),
+        store.get("ocrAutoRecognize").as_ref(),
+        shortcut,
+    )
+}
+
+fn recognizes_immediately(
+    shortcuts: Option<&serde_json::Value>,
+    auto_recognize: Option<&serde_json::Value>,
+    shortcut: &str,
+) -> bool {
+    let quiet = shortcuts
+        .and_then(|groups| groups.get(shortcut))
+        .and_then(|group| group.get("mode"))
+        .and_then(serde_json::Value::as_str)
+        == Some("quiet");
+    quiet || auto_recognize.and_then(serde_json::Value::as_bool) != Some(false)
+}
+
+/// Load the selected OCR engine's models in the background, e.g. while the user selects a region.
+pub fn warm_up_ocr_engine(app: &AppHandle) {
+    let (engine, language) = ocr_settings(app);
     tauri::async_runtime::spawn_blocking(move || {
         super::ocr::warm_up_ocr(&engine, language.as_deref())
     });
@@ -616,24 +670,59 @@ async fn pin_selection(
         screen,
         ..
     } = session;
-    let (png, size) = tauri::async_runtime::spawn_blocking(move || {
-        let (width, height, rgba) = screen.crop_rgba(selection);
-        let png = encode_png(width, height, &rgba, screen.icc_profile.as_deref())?;
-        Ok::<_, AppError>((png, (width, height)))
+    // the whole screen is released once the selection is copied out of it
+    let (pixels, icc_profile) = tauri::async_runtime::spawn_blocking(move || {
+        Ok::<_, AppError>((screen.crop(selection)?, screen.icc_profile))
     })
     .await
     .map_err(|e| e.to_string())??;
+    let pixels = Arc::new(pixels);
+    let capture_id = CAPTURE_ID.fetch_add(1, Ordering::Relaxed) + 1;
+
+    // when the main window will recognize the capture right away, start now instead of after
+    // the pin has painted and the main window has asked; engines that read pixels need not
+    // wait for the PNG either
+    let mut recognition = None;
+    let settings = recognizes_on_release(app, &shortcut).then(|| ocr_settings(app));
+    if let Some((engine, language)) = &settings {
+        if !OcrInput::needs_png(engine) {
+            let input = OcrInput::Pixels(pixels.clone());
+            recognition = Some(start_recognition(capture_id, engine, language, input));
+        }
+    }
+    let encoding = pixels.clone();
+    let png = tauri::async_runtime::spawn_blocking(move || {
+        let (width, height) = encoding.dimensions();
+        encode_png(width, height, encoding.as_raw(), icc_profile.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let png = Arc::new(png);
+    if let Some((engine, language)) = &settings {
+        if recognition.is_none() {
+            let input = OcrInput::Png(png.clone());
+            recognition = Some(start_recognition(capture_id, engine, language, input));
+        }
+    }
+
     let timeline = CaptureTimeline {
-        size,
+        size: pixels.dimensions(),
         grabbed,
         overlay,
         released,
         encoded: released.elapsed(),
         painted: None,
     };
-    let capture_id = CAPTURE_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let png = Arc::new(png);
-    *CAPTURED_IMAGE.lock()? = Some((capture_id, CapturedImage { png, timeline }));
+    let image = CapturedImage {
+        pixels,
+        png,
+        timeline,
+    };
+    *CAPTURED_IMAGE.lock()? = Some(Pinned {
+        id: capture_id,
+        image,
+        recognition,
+    });
 
     // show the pin below the overlay and wait until it has painted the image
     let (ready, painted) = tokio::sync::oneshot::channel();
@@ -643,9 +732,9 @@ async fn pin_selection(
     if painted.is_err() {
         debug!("Pin did not report its image within {PIN_READY_TIMEOUT_MS} ms");
     }
-    if let Some((id, captured)) = CAPTURED_IMAGE.lock()?.as_mut() {
-        if *id == capture_id && matches!(painted, Ok(Ok(()))) {
-            captured.timeline.painted = Some(released.elapsed());
+    if let Some(pinned) = CAPTURED_IMAGE.lock()?.as_mut() {
+        if pinned.id == capture_id && matches!(painted, Ok(Ok(()))) {
+            pinned.image.timeline.painted = Some(released.elapsed());
         }
     }
 
@@ -679,7 +768,26 @@ pub fn pin_image_ready(capture_id: u64) -> Result<(), AppError> {
 /// Get the image of a pinned capture, refusing one that has been closed or replaced.
 pub(crate) fn captured_image(capture_id: u64) -> Result<CapturedImage, AppError> {
     match CAPTURED_IMAGE.lock()?.as_ref() {
-        Some((id, captured)) if *id == capture_id => Ok(captured.clone()),
+        Some(pinned) if pinned.id == capture_id => Ok(pinned.image.clone()),
+        _ => Err("This screenshot is no longer pinned".into()),
+    }
+}
+
+/// Get the image of a pinned capture, and the recognition started when it was released if that
+/// used the given engine and language. The recognition is handed out once, so asking again,
+/// such as to retry after a failure, recognizes the capture anew.
+pub(crate) fn take_capture_recognition(
+    capture_id: u64,
+    engine: &str,
+    language: Option<&str>,
+) -> Result<(CapturedImage, Option<Recognition>), AppError> {
+    match CAPTURED_IMAGE.lock()?.as_mut() {
+        Some(pinned) if pinned.id == capture_id => {
+            let recognition = pinned
+                .recognition
+                .take_if(|recognition| recognition.reads_with(engine, language));
+            Ok((pinned.image.clone(), recognition))
+        }
         _ => Err("This screenshot is no longer pinned".into()),
     }
 }
@@ -1176,6 +1284,32 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognition_starts_on_release_when_the_main_window_would_start_it_at_once() {
+        let shortcuts = serde_json::json!({
+            "Alt+A": { "mode": "quiet", "ocr": true },
+            "Alt+S": { "mode": "toolbar", "ocr": true }
+        });
+        let (on, off) = (serde_json::json!(true), serde_json::json!(false));
+        // Quick Mode always recognizes right away
+        assert!(recognizes_immediately(
+            Some(&shortcuts),
+            Some(&off),
+            "Alt+A"
+        ));
+        // Pin Mode does with "Recognize on Capture", which is on until it is turned off
+        assert!(recognizes_immediately(Some(&shortcuts), Some(&on), "Alt+S"));
+        assert!(recognizes_immediately(Some(&shortcuts), None, "Alt+S"));
+        assert!(!recognizes_immediately(
+            Some(&shortcuts),
+            Some(&off),
+            "Alt+S"
+        ));
+        // a shortcut missing from the settings is handled like one in Pin Mode
+        assert!(!recognizes_immediately(None, Some(&off), "Alt+D"));
+        assert!(recognizes_immediately(None, None, "Alt+D"));
+    }
 
     #[test]
     fn ocr_dialogs_are_exclusive_until_the_response_runs_or_is_dropped() {

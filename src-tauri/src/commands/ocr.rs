@@ -1,12 +1,16 @@
-use super::capture::{captured_image, CaptureTimeline};
+use super::capture::{captured_image, take_capture_recognition, CaptureTimeline, CapturedImage};
 use super::tray::localized_message;
 use crate::error::AppError;
+use image::RgbaImage;
 use log::{debug, warn};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
+use tokio::sync::watch;
 
 // small image of text; recognizing it once makes an engine load its models
 const WARM_UP_IMAGE: &[u8] = include_bytes!("../../models/ocr-warm-up.png");
@@ -86,6 +90,9 @@ impl OcrLine {
 pub struct OcrResult {
     pub text: String,
     pub lines: Vec<OcrLine>,
+    /// Whether the built-in engine read the capture because the system engine is unavailable.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
 }
 
 impl OcrResult {
@@ -95,7 +102,11 @@ impl OcrResult {
             .iter()
             .flat_map(|line| [line.text.as_str(), line.separator.as_str()])
             .collect();
-        Self { text, lines }
+        Self {
+            text,
+            lines,
+            fallback: false,
+        }
     }
 
     /// Build a result from lines the engine already put in reading order, one per row.
@@ -242,33 +253,205 @@ fn ms(duration: Duration) -> String {
 /// One log line following a capture from its shortcut to its recognized text.
 ///
 /// Stages before the release are timed from the shortcut, later ones from the release, so the
-/// line shows both how fast the overlay appeared and how long the user waited for text.
+/// line shows both how fast the overlay appeared and how long the user waited for text. Without
+/// a timeline, the capture was closed or not yet pinned when recognition ended.
 fn describe_capture(
     capture_id: u64,
-    timeline: &CaptureTimeline,
-    (requested, finished): (Instant, Instant),
+    timeline: Option<&CaptureTimeline>,
+    (started, finished): (Instant, Instant),
     engine: &str,
     stages: &Stages,
     result: &Result<OcrResult, AppError>,
 ) -> String {
-    let (width, height) = timeline.size;
-    let since_release = |instant: Instant| ms(instant.saturating_duration_since(timeline.released));
-    let painted = timeline
-        .painted
-        .map_or_else(|| "not reported".to_string(), ms);
     let outcome = match result {
+        Ok(result) if result.fallback => {
+            format!("{} lines (built-in fallback)", result.lines.len())
+        }
         Ok(result) => format!("{} lines", result.lines.len()),
         Err(_) => "failed".to_string(),
     };
+    let Some(timeline) = timeline else {
+        let took = ms(finished.saturating_duration_since(started));
+        return format!(
+            "Capture {capture_id} (not pinned): {engine} in {took}: {stages} -> {outcome}"
+        );
+    };
+    let (width, height) = timeline.size;
+    let since_release = |instant: Instant| ms(instant.saturating_duration_since(timeline.released));
+    // recognition started on release often ends before the pin has painted
+    let painted = timeline.painted.map_or_else(|| "pending".to_string(), ms);
     format!(
         "Capture {capture_id} ({width}x{height}): grab {}, overlay {} | after release: PNG {}, \
-         pin {painted}, OCR requested {}, done {} | {engine}: {stages} -> {outcome}",
+         pin {painted}, OCR started {}, done {} | {engine}: {stages} -> {outcome}",
         ms(timeline.grabbed),
         ms(timeline.overlay),
         ms(timeline.encoded),
-        since_release(requested),
+        since_release(started),
         since_release(finished),
     )
+}
+
+/// What an engine reads: the captured pixels, or the PNG made of them for the pin.
+pub(crate) enum OcrInput {
+    Pixels(Arc<RgbaImage>),
+    Png(Arc<Vec<u8>>),
+}
+
+impl OcrInput {
+    /// Whether the engine reads PNG data: Apple Vision does, the others read pixels.
+    pub fn needs_png(engine: &str) -> bool {
+        cfg!(target_os = "macos") && engine == "system"
+    }
+
+    /// The input the engine reads, taken from a pinned capture.
+    fn of(captured: &CapturedImage, engine: &str) -> Self {
+        if Self::needs_png(engine) {
+            Self::Png(captured.png.clone())
+        } else {
+            Self::Pixels(captured.pixels.clone())
+        }
+    }
+
+    /// The pixels, decoded from the PNG if that is all there is.
+    fn pixels(&self, stages: &mut Stages) -> Result<Cow<'_, RgbaImage>, AppError> {
+        match self {
+            Self::Pixels(pixels) => Ok(Cow::Borrowed(pixels)),
+            Self::Png(png) => stages.time("decode", || decode_png(png)).map(Cow::Owned),
+        }
+    }
+
+    /// The PNG data, encoded from the pixels if there is none.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn png(&self, stages: &mut Stages) -> Result<Cow<'_, [u8]>, AppError> {
+        match self {
+            Self::Png(png) => Ok(Cow::Borrowed(png)),
+            Self::Pixels(pixels) => {
+                let (width, height) = pixels.dimensions();
+                let encode = || super::capture::encode_png(width, height, pixels.as_raw(), None);
+                stages.time("encode", encode).map(Cow::Owned)
+            }
+        }
+    }
+}
+
+/// Decode PNG data as opaque RGBA pixels.
+fn decode_png(png: &[u8]) -> Result<RgbaImage, AppError> {
+    image::load_from_memory(png)
+        .map(image::DynamicImage::into_rgba8)
+        .map_err(|e| format!("Failed to read the captured image: {}", e).into())
+}
+
+/// Recognition of a pinned capture running in the background, which any number of requests
+/// can wait for.
+#[derive(Clone)]
+pub(crate) struct Recognition {
+    engine: String,
+    language: Option<String>,
+    result: watch::Receiver<Option<Result<OcrResult, AppError>>>,
+}
+
+impl Recognition {
+    /// Whether this recognition reads the capture the way the given request would.
+    pub fn reads_with(&self, engine: &str, language: Option<&str>) -> bool {
+        self.engine == engine && self.language.as_deref() == language
+    }
+
+    /// Whether the recognition has ended.
+    fn is_done(&self) -> bool {
+        self.result.borrow().is_some()
+    }
+
+    /// Wait for the recognized text.
+    async fn finish(mut self) -> Result<OcrResult, AppError> {
+        let result = self
+            .result
+            .wait_for(Option::is_some)
+            .await
+            .map(|result| result.clone());
+        match result {
+            Ok(Some(result)) => result,
+            // the engine panicked before it could report
+            _ => Err("Text recognition stopped unexpectedly".into()),
+        }
+    }
+}
+
+/// Start recognizing a capture in the background and log its timeline when it ends.
+pub(crate) fn start_recognition(
+    capture_id: u64,
+    engine: &str,
+    language: &Option<String>,
+    input: OcrInput,
+) -> Recognition {
+    let (sender, result) = watch::channel(None);
+    let recognition = Recognition {
+        engine: engine.to_string(),
+        language: language.clone(),
+        result,
+    };
+    let (engine, language) = (engine.to_string(), language.clone());
+    let started = Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut stages = Stages::default();
+        let result = recognize(&engine, language.as_deref(), &input, &mut stages);
+        let times = (started, Instant::now());
+        let timeline = captured_image(capture_id)
+            .ok()
+            .map(|captured| captured.timeline);
+        debug!(
+            "{}",
+            describe_capture(
+                capture_id,
+                timeline.as_ref(),
+                times,
+                &engine,
+                &stages,
+                &result
+            )
+        );
+        // nobody waits for a capture that was closed or replaced
+        let _ = sender.send(Some(result));
+    });
+    recognition
+}
+
+/// Recognize text with an engine, recording its steps in `stages`.
+///
+/// The system engine is replaced by the built-in one where it is unavailable, and the result
+/// says so.
+fn recognize(
+    engine: &str,
+    language: Option<&str>,
+    input: &OcrInput,
+    stages: &mut Stages,
+) -> Result<OcrResult, AppError> {
+    match engine {
+        "system" if !system_available() => {
+            debug!("The system OCR engine is unavailable, using the built-in one");
+            let pixels = input.pixels(stages)?;
+            let mut result = builtin::recognize_pixels(&pixels, stages)?;
+            result.fallback = true;
+            Ok(result)
+        }
+        "system" => recognize_system(input, language, stages),
+        "paddle_builtin" => {
+            let pixels = input.pixels(stages)?;
+            builtin::recognize_pixels(&pixels, stages)
+        }
+        other => Err(format!("Unsupported OCR engine: {}", other).into()),
+    }
+}
+
+/// Whether the operating system can recognize text: Windows only with an OCR language installed.
+fn system_available() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        winrt::available()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
 }
 
 /// Recognize text in a pinned capture.
@@ -277,6 +460,9 @@ fn describe_capture(
 /// `language` is the BCP-47 tag Windows OCR reads; without one, or when it is no longer installed,
 /// Windows uses the user's profile languages. Other engines choose languages themselves.
 /// Fails if `capture_id` is no longer pinned, so results never belong to another screenshot.
+///
+/// The first request for the engine and language the capture started being recognized with
+/// when its selection was released gets that result; others recognize the capture anew.
 #[tauri::command]
 pub async fn recognize_captured_image(
     app: AppHandle,
@@ -284,27 +470,28 @@ pub async fn recognize_captured_image(
     capture_id: u64,
     language: Option<String>,
 ) -> Result<OcrResult, AppError> {
-    let requested = Instant::now();
-    let captured = captured_image(capture_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let image = captured.png.as_slice();
-        let mut stages = Stages::default();
-        let result = match engine.as_str() {
-            "system" => recognize_system(image, language.as_deref(), &mut stages),
-            "paddle_builtin" => builtin::recognize_in_stages(image, &mut stages),
-            other => Err(format!("Unsupported OCR engine: {}", other).into()),
-        };
-        let times = (requested, Instant::now());
-        let timeline = &captured.timeline;
-        debug!(
-            "{}",
-            describe_capture(capture_id, timeline, times, &engine, &stages, &result)
-        );
-        result
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|error| localize_error(&app, error))
+    let language = language.filter(|language| !language.is_empty());
+    let (captured, started) = take_capture_recognition(capture_id, &engine, language.as_deref())?;
+    let recognition = match started {
+        Some(recognition) => {
+            let requested = ms(captured.timeline.released.elapsed());
+            let state = if recognition.is_done() {
+                "done"
+            } else {
+                "running"
+            };
+            debug!("Capture {capture_id}: {requested} after release, the recognition started then was {state}");
+            recognition
+        }
+        None => {
+            let input = OcrInput::of(&captured, &engine);
+            start_recognition(capture_id, &engine, &language, input)
+        }
+    };
+    recognition
+        .finish()
+        .await
+        .map_err(|error| localize_error(&app, error))
 }
 
 /// Show a failure the user can fix in the interface language; others keep their English details.
@@ -336,8 +523,12 @@ pub async fn get_ocr_languages() -> Result<Vec<OcrLanguage>, AppError> {
 /// Apple Vision needs 10-20 seconds for this on Intel Macs. Blocks the calling thread and
 /// does nothing if the engine has already been warmed up.
 pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
-    let builtin = engine == "paddle_builtin";
-    let warmed = if builtin {
+    // captures are read with the built-in engine where the system one is unavailable
+    let engine = match engine {
+        "system" if !system_available() => "paddle_builtin",
+        engine => engine,
+    };
+    let warmed = if engine == "paddle_builtin" {
         &BUILTIN_WARMED
     } else {
         &SYSTEM_WARMED
@@ -346,11 +537,8 @@ pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
         return;
     }
     let started = Instant::now();
-    let result = if builtin {
-        builtin::recognize(WARM_UP_IMAGE)
-    } else {
-        recognize_system(WARM_UP_IMAGE, language, &mut Stages::default())
-    };
+    let input = OcrInput::Png(Arc::new(WARM_UP_IMAGE.to_vec()));
+    let result = recognize(engine, language, &input, &mut Stages::default());
     match result {
         Ok(_) => debug!("Warmed up {} OCR in {:?}", engine, started.elapsed()),
         Err(error) => {
@@ -363,7 +551,7 @@ pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
 
 /// Recognize text with the operating system's OCR engine, recording its steps in `stages`.
 fn recognize_system(
-    image: &[u8],
+    input: &OcrInput,
     language: Option<&str>,
     stages: &mut Stages,
 ) -> Result<OcrResult, AppError> {
@@ -371,11 +559,13 @@ fn recognize_system(
     {
         // Vision detects the language among the ones it supports
         let _ = language;
-        stages.time("vision", || vision::recognize(image))
+        let png = input.png(stages)?;
+        stages.time("vision", || vision::recognize(&png))
     }
     #[cfg(target_os = "windows")]
     {
-        winrt::recognize(image, language, stages)
+        let pixels = input.pixels(stages)?;
+        winrt::recognize(&pixels, language, stages)
     }
 }
 
@@ -390,6 +580,36 @@ fn fit_within(width: u32, height: u32, max: u32) -> Option<(u32, u32)> {
     let scale = f64::from(max) / f64::from(longest);
     let fit = |side: u32| ((f64::from(side) * scale).round() as u32).clamp(1, max);
     Some((fit(width), fit(height)))
+}
+
+// average word height, in pixels, Windows OCR reads most reliably; Text Grab rescales captures to
+// it, and ignores smaller changes of size than `MIN_RESCALE`
+#[cfg(any(target_os = "windows", test))]
+const IDEAL_WORD_HEIGHT: f64 = 40.0;
+#[cfg(any(target_os = "windows", test))]
+const MIN_RESCALE: f64 = 1.25;
+
+// word height assumed when nothing was read, which is often text too small to be found
+#[cfg(any(target_os = "windows", test))]
+const UNREAD_WORD_HEIGHT: f64 = 10.0;
+
+/// Size at which to read an image again so that its words become about `IDEAL_WORD_HEIGHT`
+/// pixels tall, within `max` pixels on each side, or `None` if it would not grow by at least
+/// `MIN_RESCALE`. Large text is not shrunk.
+#[cfg(any(target_os = "windows", test))]
+fn rescaled_size(
+    word_height: Option<f64>,
+    (width, height): (u32, u32),
+    max: u32,
+) -> Option<(u32, u32)> {
+    let word_height = word_height.unwrap_or(UNREAD_WORD_HEIGHT).max(1.0);
+    let longest = f64::from(width.max(height));
+    let scale = (IDEAL_WORD_HEIGHT / word_height).min(f64::from(max) / longest);
+    if scale < MIN_RESCALE {
+        return None;
+    }
+    let grow = |side: u32| ((f64::from(side) * scale).round() as u32).clamp(1, max);
+    Some((grow(width), grow(height)))
 }
 
 /// Join OCR words, omitting the spaces some engines insert between Chinese and Japanese characters.
@@ -417,7 +637,7 @@ fn join_words<S: AsRef<str>>(words: &[S]) -> String {
 mod builtin {
     use super::{OcrLine, OcrResult, Stages, BUILTIN_WARMED};
     use crate::error::AppError;
-    use image::{DynamicImage, Rgb, RgbImage};
+    use image::{DynamicImage, ImageBuffer, Pixel, Rgb, RgbImage, RgbaImage};
     use log::debug;
     use pure_onnx_ocr::{DetLimitType, OcrEngine, OcrEngineBuilder, StageTimings};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -515,14 +735,14 @@ mod builtin {
     }
 
     /// Median color of the image border, the background of most captures.
-    fn border_color(image: &RgbImage) -> Rgb<u8> {
+    fn border_color<P: Pixel<Subpixel = u8>>(image: &ImageBuffer<P, Vec<u8>>) -> Rgb<u8> {
         let (width, height) = image.dimensions();
         let mut channels: [Vec<u8>; 3] = Default::default();
         let border = (0..width)
             .flat_map(|x| [(x, 0), (x, height.saturating_sub(1))])
             .chain((0..height).flat_map(|y| [(0, y), (width.saturating_sub(1), y)]));
         for (x, y) in border {
-            for (values, value) in channels.iter_mut().zip(image.get_pixel(x, y).0) {
+            for (values, value) in channels.iter_mut().zip(image.get_pixel(x, y).to_rgb().0) {
                 values.push(value);
             }
         }
@@ -542,22 +762,33 @@ mod builtin {
         height: f64,
     }
 
-    fn pad(image: &[u8]) -> Result<Padded, AppError> {
-        let capture = image::load_from_memory(image)
-            .map_err(|e| format!("Failed to read the captured image: {}", e))?
-            .into_rgb8();
+    /// Copy a capture onto its background, dropping the alpha channel the engine does not read.
+    fn pad(capture: &RgbaImage) -> Padded {
         let (width, height) = capture.dimensions();
         let (padded_width, padded_height) = padded_size(width, height);
         let (left, top) = ((padded_width - width) / 2, (padded_height - height) / 2);
-        let mut padded = RgbImage::from_pixel(padded_width, padded_height, border_color(&capture));
-        image::imageops::replace(&mut padded, &capture, left.into(), top.into());
-        Ok(Padded {
+        let mut padded = RgbImage::from_pixel(padded_width, padded_height, border_color(capture));
+        let (row_length, padded_row_length) = (width as usize * 4, padded_width as usize * 3);
+        let rows = capture.as_raw().chunks_exact(row_length);
+        let padded_rows = padded
+            .chunks_exact_mut(padded_row_length)
+            .skip(top as usize);
+        for (row, padded_row) in rows.zip(padded_rows) {
+            let start = left as usize * 3;
+            let target = padded_row[start..start + width as usize * 3]
+                .as_chunks_mut::<3>()
+                .0;
+            for (pixel, rgba) in target.iter_mut().zip(row.as_chunks::<4>().0) {
+                pixel.copy_from_slice(&rgba[..3]);
+            }
+        }
+        Padded {
             image: DynamicImage::ImageRgb8(padded),
             left: left.into(),
             top: top.into(),
             width: width.into(),
             height: height.into(),
-        })
+        }
     }
 
     /// Release the engine once it has not been used for `IDLE_RELEASE`.
@@ -585,14 +816,15 @@ mod builtin {
         stage.preprocess + stage.inference + stage.postprocess
     }
 
-    /// Recognize text with the built-in PaddleOCR engine.
-    pub fn recognize(image: &[u8]) -> Result<OcrResult, AppError> {
-        recognize_in_stages(image, &mut Stages::default())
+    /// Recognize text in a PNG image with the built-in PaddleOCR engine.
+    #[cfg(test)]
+    pub fn recognize(png: &[u8]) -> Result<OcrResult, AppError> {
+        recognize_pixels(&super::decode_png(png)?, &mut Stages::default())
     }
 
     /// Recognize text with the built-in PaddleOCR engine, recording its steps in `stages`.
-    pub fn recognize_in_stages(image: &[u8], stages: &mut Stages) -> Result<OcrResult, AppError> {
-        let padded = stages.time("prepare", || pad(image))?;
+    pub fn recognize_pixels(image: &RgbaImage, stages: &mut Stages) -> Result<OcrResult, AppError> {
+        let padded = stages.time("prepare", || pad(image));
         let waiting = Instant::now();
         let mut engine = ENGINE.lock().unwrap_or_else(|poisoned| {
             // a panic inside the models left the engine in an unknown state; load it again
@@ -715,6 +947,32 @@ mod builtin {
         }
 
         #[test]
+        fn interface_text_at_100_percent_scaling_is_read_without_enlarging() {
+            // rendered with the system font at 1x with grayscale anti-aliasing, as on a display at
+            // 100% scaling: 11 px light-on-dark text, and 12 px gray text on white. Enlarging such
+            // captures did not help this engine, which already scales each line to 48 px for
+            // recognition: from 9 to 14 px, reading them as they are missed no more characters
+            // than enlarging them 1.5, 2 or 3 times
+            let captures: [&[u8]; 2] = [
+                include_bytes!("../../tests/fixtures/ocr-1x-11px-dark.png"),
+                include_bytes!("../../tests/fixtures/ocr-1x-12px-gray.png"),
+            ];
+            let expected = [
+                "Settings General Shortcuts History",
+                "Recognize text in screenshots at 100% scaling",
+                "截图识字支持中文和英文混合识别",
+                "Version 1.3.2 (build 4086), updated 12/16/2026",
+            ];
+            // spaces between words are judged from gaps, and a narrow one may be missed
+            let characters = |line: &str| line.replace(' ', "");
+            for capture in captures {
+                let result = super::recognize(capture).unwrap();
+                let lines: Vec<String> = result.text.lines().map(characters).collect();
+                assert_eq!(lines, expected.map(characters), "{:?}", result.text);
+            }
+        }
+
+        #[test]
         fn small_text_in_a_capture_across_a_5k_display_is_recognized() {
             let encode = |image: &image::RgbImage| {
                 let mut png = Vec::new();
@@ -827,7 +1085,7 @@ mod builtin {
             for (threads, batch) in settings {
                 let engine = super::build_engine_with(threads, batch).unwrap();
                 let run = |png: &[u8]| {
-                    let padded = super::pad(png).unwrap();
+                    let padded = super::pad(&super::super::decode_png(png).unwrap());
                     let started = Instant::now();
                     let lines = engine.run_from_image(&padded.image).unwrap().len();
                     (started.elapsed(), lines)
@@ -1021,6 +1279,8 @@ mod vision {
 mod winrt {
     use super::{join_words, OcrLanguage, OcrLine, OcrResult, Stages, WINDOWS_OCR_UNAVAILABLE};
     use crate::error::AppError;
+    use image::imageops::FilterType;
+    use image::RgbaImage;
     use log::warn;
     use windows::core::HSTRING;
     use windows::Globalization::Language;
@@ -1046,24 +1306,12 @@ mod winrt {
         }
     }
 
-    /// Decode a PNG into BGRA pixels for SoftwareBitmap.
-    fn decode_bgra(image: &[u8]) -> Result<(u32, u32, Vec<u8>), AppError> {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(image));
-        decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-        let size = reader
-            .output_buffer_size()
-            .ok_or("Captured image is too large")?;
-        let mut pixels = vec![0; size];
-        let info = reader.next_frame(&mut pixels).map_err(|e| e.to_string())?;
-        pixels.truncate(info.buffer_size());
-        if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-            return Err("Unsupported captured image format".into());
-        }
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        Ok((info.width, info.height, pixels))
+    /// Whether Windows OCR can read any language on this system.
+    pub fn available() -> bool {
+        let _com = ComGuard::new();
+        OcrEngine::AvailableRecognizerLanguages()
+            .and_then(|languages| languages.Size())
+            .is_ok_and(|count| count > 0)
     }
 
     /// Languages Windows OCR can recognize on this system.
@@ -1112,34 +1360,55 @@ mod winrt {
 
     /// Recognize text with Windows.Media.Ocr in the chosen language, recording its steps in `stages`.
     pub fn recognize(
-        image: &[u8],
+        image: &RgbaImage,
         language: Option<&str>,
         stages: &mut Stages,
     ) -> Result<OcrResult, AppError> {
         let _com = ComGuard::new();
-        let (width, height, pixels) = stages.time("decode", || decode_bgra(image))?;
-
-        // Windows OCR rejects larger images, so oversized captures are read at a reduced size
-        // and the boxes are scaled back; resizing treats the BGRA channels like RGBA ones
-        let max = OcrEngine::MaxImageDimension().map_err(|e| e.to_string())?;
-        let (bitmap_width, bitmap_height, pixels) = match super::fit_within(width, height, max) {
-            Some((fit_width, fit_height)) => {
-                let original = image::RgbaImage::from_raw(width, height, pixels)
-                    .ok_or("Invalid captured image")?;
-                let resized = image::imageops::resize(
-                    &original,
-                    fit_width,
-                    fit_height,
-                    image::imageops::FilterType::Triangle,
-                );
-                (fit_width, fit_height, resized.into_raw())
-            }
-            None => (width, height, pixels),
-        };
-        let scale_x = f64::from(width) / f64::from(bitmap_width);
-        let scale_y = f64::from(height) / f64::from(bitmap_height);
-
         let engine = create_engine(language)?;
+        // Windows OCR rejects larger images, so oversized captures are read at a reduced size
+        let max = OcrEngine::MaxImageDimension().map_err(|e| e.to_string())?;
+        let (width, height) = image.dimensions();
+        let size = super::fit_within(width, height, max).unwrap_or((width, height));
+        let (mut lines, word_height) = stages.time("recognize", || read(&engine, image, size))?;
+        // Windows OCR misreads or misses small text, such as interface text at 100% display
+        // scaling; like Text Grab, read the capture again at a size that makes its words about
+        // 40 pixels tall, keeping the first reading if the second finds nothing
+        if let Some(size) = super::rescaled_size(word_height, size, max) {
+            let (rescaled, _) = stages.time("rescaled", || read(&engine, image, size))?;
+            if !rescaled.is_empty() || lines.is_empty() {
+                lines = rescaled;
+            }
+        }
+        Ok(OcrResult::from_lines(lines))
+    }
+
+    /// Read a capture at the given size, returning its lines in capture pixels and the average
+    /// height of its words in the pixels it was read at, if it has any.
+    fn read(
+        engine: &OcrEngine,
+        image: &RgbaImage,
+        (bitmap_width, bitmap_height): (u32, u32),
+    ) -> Result<(Vec<OcrLine>, Option<f64>), AppError> {
+        let (width, height) = image.dimensions();
+        let resized;
+        let source = if (bitmap_width, bitmap_height) == (width, height) {
+            image
+        } else {
+            // shrinking averages neighboring pixels; enlarging keeps strokes sharp
+            let filter = if bitmap_width > width {
+                FilterType::CatmullRom
+            } else {
+                FilterType::Triangle
+            };
+            resized = image::imageops::resize(image, bitmap_width, bitmap_height, filter);
+            &resized
+        };
+        // SoftwareBitmap reads BGRA
+        let mut pixels = source.as_raw().clone();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
         let buffer =
             CryptographicBuffer::CreateFromByteArray(&pixels).map_err(|e| e.to_string())?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
@@ -1149,15 +1418,16 @@ mod winrt {
             bitmap_height as i32,
         )
         .map_err(|e| e.to_string())?;
-        let result = stages
-            .time("recognize", || {
-                engine
-                    .RecognizeAsync(&bitmap)
-                    .and_then(|operation| operation.join())
-            })
+        let result = engine
+            .RecognizeAsync(&bitmap)
+            .and_then(|operation| operation.join())
             .map_err(|e| e.to_string())?;
 
+        // boxes are scaled back to the captured image
+        let scale_x = f64::from(width) / f64::from(bitmap_width);
+        let scale_y = f64::from(height) / f64::from(bitmap_height);
         let mut lines = Vec::new();
+        let mut word_heights = Vec::new();
         for line in result.Lines().map_err(|e| e.to_string())? {
             let mut texts = Vec::new();
             // union of the word rectangles in captured image pixels
@@ -1165,6 +1435,7 @@ mod winrt {
             for word in line.Words().map_err(|e| e.to_string())? {
                 texts.push(word.Text().map_err(|e| e.to_string())?.to_string());
                 let rect = word.BoundingRect().map_err(|e| e.to_string())?;
+                word_heights.push(f64::from(rect.Height));
                 let (left, top) = (f64::from(rect.X) * scale_x, f64::from(rect.Y) * scale_y);
                 let right = left + f64::from(rect.Width) * scale_x;
                 let bottom = top + f64::from(rect.Height) * scale_y;
@@ -1182,7 +1453,9 @@ mod winrt {
                 bottom - top,
             ));
         }
-        Ok(OcrResult::from_lines(lines))
+        let word_height = (!word_heights.is_empty())
+            .then(|| word_heights.iter().sum::<f64>() / word_heights.len() as f64);
+        Ok((lines, word_height))
     }
 }
 
@@ -1251,25 +1524,42 @@ mod tests {
         assert_eq!(
             describe_capture(
                 7,
-                &timeline,
+                Some(&timeline),
                 times,
                 "paddle_builtin",
                 &stages,
                 &Ok(OcrResult::from_lines(lines))
             ),
             "Capture 7 (1240x470): grab 42ms, overlay 61ms | after release: PNG 9ms, pin 85ms, \
-             OCR requested 160ms, done 590ms | paddle_builtin: prepare 6ms, detect 210ms, \
+             OCR started 160ms, done 590ms | paddle_builtin: prepare 6ms, detect 210ms, \
              recognize 205ms -> 2 lines"
         );
 
+        // recognition started on release can end before the pin has painted
         timeline.painted = None;
         let failed: Result<OcrResult, AppError> = Err("Unsupported OCR engine: other".into());
-        let line = describe_capture(8, &timeline, times, "other", &Stages::default(), &failed);
+        let line = describe_capture(
+            8,
+            Some(&timeline),
+            times,
+            "other",
+            &Stages::default(),
+            &failed,
+        );
         assert!(
-            line.ends_with(
-                "pin not reported, OCR requested 160ms, done 590ms | other: - -> failed"
-            ),
+            line.ends_with("pin pending, OCR started 160ms, done 590ms | other: - -> failed"),
             "{line}"
+        );
+
+        // a capture closed before its recognition ended has no timeline left
+        let fallback = OcrResult {
+            fallback: true,
+            ..OcrResult::default()
+        };
+        assert_eq!(
+            describe_capture(9, None, times, "system", &stages, &Ok(fallback)),
+            "Capture 9 (not pinned): system in 430ms: prepare 6ms, detect 210ms, recognize 205ms \
+             -> 0 lines (built-in fallback)"
         );
     }
 
@@ -1393,6 +1683,42 @@ mod tests {
         assert_eq!(fit_within(3000, 15000, 10000), Some((2000, 10000)));
         // a thin strip keeps at least one pixel
         assert_eq!(fit_within(30000, 1, 10000), Some((10000, 1)));
+    }
+
+    #[test]
+    fn a_started_recognition_is_shared_only_with_requests_reading_the_same_way() {
+        let pixels = Arc::new(decode_png(WARM_UP_IMAGE).unwrap());
+        // capture 0 is never pinned, so the log line has no timeline
+        let recognition = start_recognition(0, "paddle_builtin", &None, OcrInput::Pixels(pixels));
+        assert!(recognition.reads_with("paddle_builtin", None));
+        assert!(!recognition.reads_with("system", None));
+        assert!(!recognition.reads_with("paddle_builtin", Some("en-US")));
+
+        let first = tauri::async_runtime::block_on(recognition.clone().finish()).unwrap();
+        assert_eq!(first.lines.len(), 3, "{:?}", first.text);
+        assert!(recognition.is_done());
+        // a request arriving after the end gets the same result without recognizing again
+        let later = tauri::async_runtime::block_on(recognition.finish()).unwrap();
+        assert_eq!(later, first);
+    }
+
+    #[test]
+    fn small_words_are_read_again_at_about_forty_pixels_tall() {
+        // UI text at 100% scaling grows threefold, and nothing read is taken for tiny text
+        assert_eq!(
+            rescaled_size(Some(13.0), (400, 60), 10000),
+            Some((1231, 185))
+        );
+        assert_eq!(rescaled_size(None, (300, 40), 10000), Some((1200, 160)));
+        // words that are nearly or already large enough are not read again, nor shrunk
+        assert_eq!(rescaled_size(Some(34.0), (400, 60), 10000), None);
+        assert_eq!(rescaled_size(Some(80.0), (400, 60), 10000), None);
+        // growth stops at the largest image the engine accepts
+        assert_eq!(
+            rescaled_size(Some(10.0), (2000, 300), 4000),
+            Some((4000, 600))
+        );
+        assert_eq!(rescaled_size(Some(10.0), (3500, 300), 4000), None);
     }
 
     #[test]
