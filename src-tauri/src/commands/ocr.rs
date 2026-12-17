@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::sync::watch;
 
+mod layout;
+
 // small image of text; recognizing it once makes an engine load its models
 const WARM_UP_IMAGE: &[u8] = include_bytes!("../../models/ocr-warm-up.png");
 
@@ -93,112 +95,6 @@ pub struct OcrResult {
     /// Whether the built-in engine read the capture because the system engine is unavailable.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
-}
-
-impl OcrResult {
-    /// Build a result from lines in reading order, the text being each line and its separator.
-    fn from_separated(lines: Vec<OcrLine>) -> Self {
-        let text = lines
-            .iter()
-            .flat_map(|line| [line.text.as_str(), line.separator.as_str()])
-            .collect();
-        Self {
-            text,
-            lines,
-            fallback: false,
-        }
-    }
-
-    /// Build a result from lines the engine already put in reading order, one per row.
-    fn from_lines(mut lines: Vec<OcrLine>) -> Self {
-        let rows = lines.len();
-        for line in lines.iter_mut().take(rows.saturating_sub(1)) {
-            line.separator = "\n".into();
-        }
-        Self::from_separated(lines)
-    }
-
-    /// Build a result from rows of text fragments in reading order.
-    ///
-    /// Fragments of a row are joined on one line of text, and rows are separated by newlines.
-    fn from_rows(rows: Vec<Vec<OcrLine>>) -> Self {
-        let count = rows.len();
-        let mut lines = Vec::new();
-        for (index, mut row) in rows.into_iter().enumerate() {
-            separate_row(&mut row);
-            if index + 1 < count {
-                if let Some(last) = row.last_mut() {
-                    last.separator = "\n".into();
-                }
-            }
-            lines.extend(row);
-        }
-        Self::from_separated(lines)
-    }
-}
-
-/// Group text fragments into rows in reading order: rows from top to bottom, and the fragments
-/// of a row from left to right.
-///
-/// The built-in engine reports boxes in the order its detector traced them, from the topmost
-/// pixel down, so a fragment that starts slightly higher came before the one to its left, and
-/// fragments split at wide gaps ended up on separate lines.
-fn reading_order(mut lines: Vec<OcrLine>) -> Vec<Vec<OcrLine>> {
-    let center = |line: &OcrLine| line.y + line.height / 2.0;
-    lines.sort_by(|a, b| center(a).total_cmp(&center(b)));
-    let mut rows: Vec<Vec<OcrLine>> = Vec::new();
-    for line in lines {
-        match rows.last_mut() {
-            Some(row) if continues_row(row, &line) => row.push(line),
-            _ => rows.push(vec![line]),
-        }
-    }
-    for row in &mut rows {
-        row.sort_by(|a, b| a.x.total_cmp(&b.x));
-    }
-    rows
-}
-
-/// Whether a level fragment belongs to a row: it shares at least half of its height with the
-/// row's first fragment and lies beside, not above or below, every fragment already in the row.
-fn continues_row(row: &[OcrLine], line: &OcrLine) -> bool {
-    let Some(first) = row.first() else {
-        return false;
-    };
-    if first.angle != 0.0 || line.angle != 0.0 {
-        return false;
-    }
-    let shared_height = (first.y + first.height).min(line.y + line.height) - first.y.max(line.y);
-    if shared_height < first.height.min(line.height) * 0.5 {
-        return false;
-    }
-    // detection boxes are padded, so neighbors on a row may overlap a little
-    row.iter().all(|other| {
-        let shared_width = (other.x + other.width).min(line.x + line.width) - other.x.max(line.x);
-        shared_width < other.height.min(line.height) * 0.5
-    })
-}
-
-/// Separate the fragments of a row by a space, unless CJK characters meet across a narrow gap,
-/// where the engine split text that was written without one. Empty fragments are passed over.
-fn separate_row(row: &mut [OcrLine]) {
-    let mut previous: Option<usize> = None;
-    for index in 0..row.len() {
-        if row[index].text.is_empty() {
-            continue;
-        }
-        if let Some(previous) = previous {
-            let (before, after) = row.split_at_mut(index);
-            let (previous, line) = (&mut before[previous], &after[0]);
-            let gap = line.x - (previous.x + previous.width);
-            let narrow = gap < previous.height.min(line.height) * 0.5;
-            let cjk = previous.text.chars().last().is_some_and(is_cjk)
-                && line.text.chars().next().is_some_and(is_cjk);
-            let separator = if narrow && cjk { "" } else { " " };
-            previous.separator = separator.to_string();
-        }
-        previous = Some(index);
-    }
 }
 
 /// Whether a character belongs to a script written without spaces between words.
@@ -612,6 +508,55 @@ fn rescaled_size(
     Some((grow(width), grow(height)))
 }
 
+// gap between words, relative to the line's tallest word, at which Windows OCR joined separate
+// pieces of text, such as table cells or columns, into one line
+#[cfg(any(target_os = "windows", test))]
+const WORD_GAP: f64 = 1.0;
+
+/// Fragments of a Windows OCR line, split where the gap between words is wider than `WORD_GAP`
+/// times the line's height, so that table cells and columns it joined are laid out apart.
+///
+/// Each word comes with its left, top, right and bottom edges.
+#[cfg(any(target_os = "windows", test))]
+fn split_line(words: &[(String, [f64; 4])]) -> Vec<OcrLine> {
+    let height = words
+        .iter()
+        .map(|(_, [_, top, _, bottom])| bottom - top)
+        .fold(0.0, f64::max);
+    let mut fragments = Vec::new();
+    let mut start = 0;
+    for end in 1..=words.len() {
+        let split = words
+            .get(end)
+            .is_none_or(|(_, next)| next[0] - words[end - 1].1[2] > WORD_GAP * height);
+        if !split {
+            continue;
+        }
+        let part = &words[start..end];
+        let texts: Vec<&str> = part.iter().map(|(text, _)| text.as_str()).collect();
+        let [left, top, right, bottom] = part.iter().fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |[l, t, r, b], (_, [left, top, right, bottom])| {
+                [l.min(*left), t.min(*top), r.max(*right), b.max(*bottom)]
+            },
+        );
+        fragments.push(OcrLine::from_rect(
+            join_words(&texts),
+            left,
+            top,
+            right - left,
+            bottom - top,
+        ));
+        start = end;
+    }
+    fragments
+}
+
 /// Join OCR words, omitting the spaces some engines insert between Chinese and Japanese characters.
 ///
 /// Korean separates words with spaces, so Hangul keeps them.
@@ -664,6 +609,11 @@ mod builtin {
 
     // text lines recognized in one batch; larger batches were slower at every thread count
     const REC_BATCH_SIZE: usize = 1;
+
+    // confidence is the mean probability of the recognized characters: clean interface text at
+    // 1x and 2x scored 0.95 to 1, and lone icons read as a letter or two 0.19 to 0.43
+    const JUNK: f32 = 0.5;
+    const JUNK_LENGTH: usize = 3;
 
     fn inference_threads() -> usize {
         std::thread::available_parallelism()
@@ -854,7 +804,9 @@ mod builtin {
         let lines: Vec<OcrLine> = run
             .results
             .into_iter()
-            .filter(|result| !result.text.trim().is_empty())
+            .filter(|result| {
+                !result.text.trim().is_empty() && !is_junk(&result.text, result.confidence)
+            })
             .filter_map(|result| {
                 // the box is a closed ring starting at the top-left corner; boxes reaching into
                 // the margin are kept within the capture
@@ -878,7 +830,13 @@ mod builtin {
                 Some(OcrLine::from_quad(result.text.trim().to_string(), quad))
             })
             .collect();
-        Ok(OcrResult::from_rows(super::reading_order(lines)))
+        Ok(OcrResult::arrange(lines))
+    }
+
+    /// Whether a fragment is an icon or other mark misread as text: a few characters read with
+    /// little confidence. Icons read as text with high confidence, such as a grid as `88`, stay.
+    fn is_junk(text: &str, confidence: f32) -> bool {
+        confidence < JUNK && text.trim().chars().count() <= JUNK_LENGTH
     }
 
     #[cfg(test)]
@@ -944,6 +902,16 @@ mod builtin {
                 assert!(found.x >= 0.0 && found.x + found.width <= f64::from(width));
                 assert!(found.y >= 0.0 && found.y + found.height <= f64::from(height));
             }
+        }
+
+        #[test]
+        fn icons_read_as_a_few_unlikely_characters_are_left_out() {
+            // scores the engine gave to icons, a misread line and clean text
+            assert!(super::is_junk("D", 0.19));
+            assert!(super::is_junk("I", 0.43));
+            assert!(!super::is_junk("88", 0.945));
+            assert!(!super::is_junk("□小)12:45 C漁:", 0.72));
+            assert!(!super::is_junk("OK", 0.97));
         }
 
         #[test]
@@ -1270,14 +1238,14 @@ mod vision {
                         .collect()
                 })
                 .unwrap_or_default();
-            Ok(OcrResult::from_lines(lines))
+            Ok(OcrResult::arrange(lines))
         })
     }
 }
 
 #[cfg(target_os = "windows")]
 mod winrt {
-    use super::{join_words, OcrLanguage, OcrLine, OcrResult, Stages, WINDOWS_OCR_UNAVAILABLE};
+    use super::{split_line, OcrLanguage, OcrLine, OcrResult, Stages, WINDOWS_OCR_UNAVAILABLE};
     use crate::error::AppError;
     use image::imageops::FilterType;
     use image::RgbaImage;
@@ -1380,7 +1348,7 @@ mod winrt {
                 lines = rescaled;
             }
         }
-        Ok(OcrResult::from_lines(lines))
+        Ok(OcrResult::arrange(lines))
     }
 
     /// Read a capture at the given size, returning its lines in capture pixels and the average
@@ -1429,29 +1397,18 @@ mod winrt {
         let mut lines = Vec::new();
         let mut word_heights = Vec::new();
         for line in result.Lines().map_err(|e| e.to_string())? {
-            let mut texts = Vec::new();
-            // union of the word rectangles in captured image pixels
-            let mut bounds: Option<(f64, f64, f64, f64)> = None;
+            // words and their rectangles in captured image pixels
+            let mut words = Vec::new();
             for word in line.Words().map_err(|e| e.to_string())? {
-                texts.push(word.Text().map_err(|e| e.to_string())?.to_string());
+                let text = word.Text().map_err(|e| e.to_string())?.to_string();
                 let rect = word.BoundingRect().map_err(|e| e.to_string())?;
                 word_heights.push(f64::from(rect.Height));
                 let (left, top) = (f64::from(rect.X) * scale_x, f64::from(rect.Y) * scale_y);
                 let right = left + f64::from(rect.Width) * scale_x;
                 let bottom = top + f64::from(rect.Height) * scale_y;
-                bounds = Some(match bounds {
-                    Some((l, t, r, b)) => (l.min(left), t.min(top), r.max(right), b.max(bottom)),
-                    None => (left, top, right, bottom),
-                });
+                words.push((text, [left, top, right, bottom]));
             }
-            let (left, top, right, bottom) = bounds.unwrap_or_default();
-            lines.push(OcrLine::from_rect(
-                join_words(&texts),
-                left,
-                top,
-                right - left,
-                bottom - top,
-            ));
+            lines.extend(split_line(&words));
         }
         let word_height = (!word_heights.is_empty())
             .then(|| word_heights.iter().sum::<f64>() / word_heights.len() as f64);
@@ -1488,18 +1445,6 @@ mod tests {
         OcrLine::from_rect(text.into(), x, y, width, height)
     }
 
-    fn texts(result: &OcrResult) -> Vec<&str> {
-        result.lines.iter().map(|line| line.text.as_str()).collect()
-    }
-
-    fn separators(result: &OcrResult) -> Vec<&str> {
-        result
-            .lines
-            .iter()
-            .map(|line| line.separator.as_str())
-            .collect()
-    }
-
     #[test]
     fn a_capture_is_logged_in_one_line_from_shortcut_to_text() {
         let millis = Duration::from_millis;
@@ -1528,7 +1473,7 @@ mod tests {
                 times,
                 "paddle_builtin",
                 &stages,
-                &Ok(OcrResult::from_lines(lines))
+                &Ok(OcrResult::arrange(lines))
             ),
             "Capture 7 (1240x470): grab 42ms, overlay 61ms | after release: PNG 9ms, pin 85ms, \
              OCR started 160ms, done 590ms | paddle_builtin: prepare 6ms, detect 210ms, \
@@ -1561,118 +1506,6 @@ mod tests {
             "Capture 9 (not pinned): system in 430ms: prepare 6ms, detect 210ms, recognize 205ms \
              -> 0 lines (built-in fallback)"
         );
-    }
-
-    #[test]
-    fn text_is_each_line_followed_by_its_separator() {
-        let lines = OcrResult::from_lines(vec![
-            fragment("first", 0.0, 0.0, 100.0, 20.0),
-            fragment("second", 0.0, 30.0, 100.0, 20.0),
-        ]);
-        assert_eq!(separators(&lines), ["\n", ""]);
-        assert_eq!(lines.text, "first\nsecond");
-        assert_eq!(OcrResult::from_lines(Vec::new()).text, "");
-
-        // an empty fragment is passed over within its row but still ends the row
-        let rows = OcrResult::from_rows(vec![
-            vec![
-                fragment("left", 0.0, 0.0, 80.0, 40.0),
-                fragment("", 100.0, 0.0, 10.0, 40.0),
-                fragment("right", 200.0, 0.0, 80.0, 40.0),
-                fragment("", 300.0, 0.0, 10.0, 40.0),
-            ],
-            vec![fragment("next", 0.0, 60.0, 80.0, 40.0)],
-        ]);
-        assert_eq!(separators(&rows), [" ", "", "", "\n", ""]);
-        assert_eq!(rows.text, "left right\nnext");
-        let joined: String = rows
-            .lines
-            .iter()
-            .map(|line| format!("{}{}", line.text, line.separator))
-            .collect();
-        assert_eq!(joined, rows.text);
-    }
-
-    #[test]
-    fn fragments_of_a_row_read_left_to_right_on_one_line() {
-        // the right fragment starts a few pixels higher, so the detector traced it first
-        let result = OcrResult::from_rows(reading_order(vec![
-            fragment("Status: Active", 760.0, 28.0, 170.0, 40.0),
-            fragment("用户名：张三", 30.0, 34.0, 170.0, 40.0),
-            fragment("Next row", 30.0, 90.0, 120.0, 40.0),
-        ]));
-        assert_eq!(
-            texts(&result),
-            ["用户名：张三", "Status: Active", "Next row"]
-        );
-        assert_eq!(separators(&result), [" ", "\n", ""]);
-        assert_eq!(result.text, "用户名：张三 Status: Active\nNext row");
-    }
-
-    #[test]
-    fn table_cells_are_read_row_by_row() {
-        let result = OcrResult::from_rows(reading_order(vec![
-            fragment("名称", 40.0, 24.0, 60.0, 36.0),
-            fragment("大小", 460.0, 23.0, 60.0, 36.0),
-            fragment("2.4 MB", 460.0, 81.0, 90.0, 36.0),
-            fragment("修改日期", 880.0, 25.0, 110.0, 36.0),
-            fragment("report.pdf", 40.0, 80.0, 140.0, 36.0),
-            fragment("2026-11-30", 880.0, 79.0, 150.0, 36.0),
-        ]));
-        assert_eq!(
-            result.text,
-            "名称 大小 修改日期\nreport.pdf 2.4 MB 2026-11-30"
-        );
-    }
-
-    #[test]
-    fn stacked_lines_stay_on_separate_rows() {
-        // padded boxes of tightly spaced lines overlap by less than half their height
-        let tight = reading_order(vec![
-            fragment("second", 0.0, 30.0, 300.0, 40.0),
-            fragment("first", 0.0, 0.0, 300.0, 40.0),
-        ]);
-        assert_eq!(tight.len(), 2);
-        assert_eq!(tight[0][0].text, "first");
-
-        // boxes sharing most of their height are still different rows when one is above the other
-        let overlapping = reading_order(vec![
-            fragment("first", 0.0, 0.0, 300.0, 40.0),
-            fragment("second", 10.0, 15.0, 300.0, 40.0),
-        ]);
-        assert_eq!(overlapping.len(), 2);
-
-        // tilted text is never merged into a row
-        let mut tilted = fragment("tilted", 400.0, 0.0, 200.0, 40.0);
-        tilted.angle = 12.0;
-        assert_eq!(
-            reading_order(vec![fragment("level", 0.0, 0.0, 300.0, 40.0), tilted]).len(),
-            2
-        );
-    }
-
-    #[test]
-    fn cjk_fragments_split_at_a_narrow_gap_join_without_a_space() {
-        let narrow = OcrResult::from_rows(reading_order(vec![
-            fragment("截图", 0.0, 0.0, 80.0, 40.0),
-            fragment("识字", 85.0, 0.0, 80.0, 40.0),
-        ]));
-        assert_eq!(narrow.text, "截图识字");
-        assert_eq!(separators(&narrow), ["", ""]);
-
-        // menu items and other CJK words set apart keep a space
-        let wide = OcrResult::from_rows(reading_order(vec![
-            fragment("文件", 0.0, 0.0, 52.0, 36.0),
-            fragment("编辑", 120.0, 0.0, 52.0, 36.0),
-        ]));
-        assert_eq!(wide.text, "文件 编辑");
-
-        // Latin words split at any gap keep their space
-        let latin = OcrResult::from_rows(reading_order(vec![
-            fragment("Screenshot", 0.0, 0.0, 160.0, 40.0),
-            fragment("OCR", 162.0, 0.0, 60.0, 40.0),
-        ]));
-        assert_eq!(latin.text, "Screenshot OCR");
     }
 
     #[test]
@@ -1728,6 +1561,27 @@ mod tests {
         header.extend_from_slice(&480u32.to_be_bytes());
         assert_eq!(png_size(&header), Some((640, 480)));
         assert_eq!(png_size(b"not a png"), None);
+    }
+
+    #[test]
+    fn windows_lines_split_where_words_are_far_apart() {
+        let word =
+            |text: &str, left: f64, right: f64| (text.to_string(), [left, 10.0, right, 30.0]);
+        let fragments = split_line(&[
+            word("Name", 0.0, 44.0),
+            word("Jane", 200.0, 240.0),
+            word("Doe", 246.0, 280.0),
+            word("截图", 400.0, 440.0),
+            word("识字", 442.0, 482.0),
+        ]);
+        let texts: Vec<&str> = fragments.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["Name", "Jane Doe", "截图识字"]);
+        let second = &fragments[1];
+        assert_eq!(
+            (second.x, second.y, second.width, second.height),
+            (200.0, 10.0, 80.0, 20.0)
+        );
+        assert!(split_line(&[]).is_empty());
     }
 
     #[test]
