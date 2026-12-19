@@ -255,6 +255,8 @@ export type AnnotationTool = 'rectangle' | 'arrow' | 'brush';
 export type OcrResult = {
   text: string;
   lines: OcrLine[];
+  /** Whether the built-in engine read the capture because the system engine is unavailable. */
+  fallback?: boolean;
 };
 
 /**

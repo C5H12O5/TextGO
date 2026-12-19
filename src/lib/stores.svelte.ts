@@ -404,8 +404,15 @@ export const lmstudioHost = persisted<string>('lmstudioHost', '');
 // screenshot OCR engine
 export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system');
 
-// language Windows OCR reads as a BCP-47 tag; empty uses the user's profile languages
+// language the system OCR engine reads as a BCP-47 tag; empty uses the user's profile languages
+// on Windows and detects the language on macOS
 export const ocrLanguage = persisted<string>('ocrLanguage', '');
+
+// Apple Vision recognition level; fast reads Latin-script languages only
+export const ocrRecognitionLevel = persisted<'accurate' | 'fast'>('ocrRecognitionLevel', 'accurate');
+
+// write the lines of each recognized paragraph on one line instead of keeping every line break
+export const ocrMergeLines = persisted<boolean>('ocrMergeLines', false);
 
 // recognize screenshots as soon as they are taken instead of waiting for the OCR button
 export const ocrAutoRecognize = persisted<boolean>('ocrAutoRecognize', true);

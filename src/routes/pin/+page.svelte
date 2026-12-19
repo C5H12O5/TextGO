@@ -8,8 +8,9 @@
   import { fade } from 'svelte/transition';
 
   // OCR result for a capture, sent by the main window; quiet mode shortcuts add a notice of what
-  // was done with the text, shown until the main window closes the pin
-  type OcrNotice = 'copied' | 'empty';
+  // was done with the text, shown until the main window closes the pin, and the first reading by
+  // the built-in engine in place of an unavailable system engine says so for a few seconds
+  type OcrNotice = 'copied' | 'empty' | 'fallback';
   type OcrPayload = {
     captureId: number;
     recognizing?: boolean;
@@ -66,10 +67,20 @@
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // notice sent with the result of a quiet mode shortcut
+  // how long the notice that the built-in engine stood in for the system one stays
+  const FALLBACK_NOTICE_MS = 5000;
+
+  // notice sent with an OCR result
   let notice: OcrNotice | null = $state(null);
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   const badge = $derived(
-    notice === 'empty' ? m.ocr_no_text() : notice === 'copied' || copied ? m.ocr_text_copied() : ''
+    notice === 'empty'
+      ? m.ocr_no_text()
+      : notice === 'fallback'
+        ? m.ocr_fallback_notice()
+        : notice === 'copied' || copied
+          ? m.ocr_text_copied()
+          : ''
   );
 
   // result that arrived before the capture it belongs to was shown
@@ -320,7 +331,7 @@
     if (payload.captureId !== captureId) {
       return false;
     }
-    notice = payload.notice ?? null;
+    showNotice(payload.notice ?? null);
     if (payload.recognizing) {
       status = 'recognizing';
       return true;
@@ -364,6 +375,25 @@
   }
 
   /**
+   * Show the notice sent with a result, removing the one about the fallback engine after a while.
+   *
+   * @param next - notice to show, or null for none
+   */
+  function showNotice(next: OcrNotice | null) {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    notice = next;
+    if (next === 'fallback') {
+      noticeTimer = setTimeout(() => {
+        noticeTimer = null;
+        notice = null;
+      }, FALLBACK_NOTICE_MS);
+    }
+  }
+
+  /**
    * Forget the shown capture.
    */
   function reset() {
@@ -383,7 +413,7 @@
     drawing = null;
     undone = [];
     copied = false;
-    notice = null;
+    showNotice(null);
     window.getSelection()?.removeAllRanges();
   }
 
@@ -1038,7 +1068,7 @@
     </button>
   </div>
 
-  <!-- recognition status is shown in the docked toolbar, or by a notice in quiet mode -->
+  <!-- recognition status is shown in the docked toolbar; quiet mode and the fallback engine add a notice -->
   {#if badge && viewWidth >= 64 && viewHeight >= 24}
     <div
       class="pointer-events-none absolute bottom-1 left-1 max-w-[calc(100%-0.5rem)] truncate rounded-sm bg-black/70 px-1.5 py-0.5 text-xs text-white"

@@ -1,6 +1,6 @@
 import { createExecutionGuard, execute } from '$lib/executor';
 import { ocrAutoRecognize, shortcuts, toolbarPositionOffsetX, toolbarPositionOffsetY } from '$lib/stores.svelte';
-import type { OcrResult, Rule } from '$lib/types';
+import type { OcrEngine, OcrResult, Rule } from '$lib/types';
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -9,6 +9,15 @@ import { isMouseShortcut } from './helpers';
 
 // how long the pin of a quiet mode screenshot shows what was done with its text before closing
 const QUIET_NOTICE_MS = 1000;
+
+// engines a screenshot can be read with, offered in turn when one finds no text or fails
+const OCR_ENGINES: OcrEngine[] = ['system', 'paddle_builtin'];
+
+/**
+ * Pinned screenshot waiting for recognition, the shortcut that took it, and the engines that have
+ * read it.
+ */
+type PinnedCapture = { shortcut: string; appId: string; captureId: number; tried: OcrEngine[] };
 
 /**
  * Update case ID in rules with given prefix.
@@ -103,9 +112,9 @@ export class Manager {
           this.supersedeGestures();
           await this.handleCaptureEvent(payload.shortcut, payload.appId ?? '', payload.captureId);
         });
-        // listen for the toolbar OCR button
-        await listen<{ captureId: number }>('ocr-recognize', async (event) => {
-          await this.recognizeCapture(event.payload.captureId);
+        // listen for the toolbar OCR button, which may ask for another engine
+        await listen<{ captureId: number; engine?: OcrEngine }>('ocr-recognize', async (event) => {
+          await this.recognizeCapture(event.payload.captureId, event.payload.engine);
         });
         // a toolbar that was set up late asks again for the status it may have missed
         await listen<{ captureId: number }>('capture-status-request', async (event) => {
@@ -157,7 +166,7 @@ export class Manager {
    * @param captureId - pinned capture
    */
   private async handleCaptureEvent(shortcut: string, appId: string, captureId: number): Promise<void> {
-    this.capture = { shortcut, appId, captureId };
+    this.capture = { shortcut, appId, captureId, tried: [] };
     try {
       await Promise.all([shortcuts.ready, ocrAutoRecognize.ready]);
       if (this.capture?.captureId !== captureId) {
@@ -208,15 +217,14 @@ export class Manager {
       await this.sendToPin({ captureId, recognizing: true });
       let result: OcrResult;
       try {
-        // load OCR clients only when a region has been captured
-        const { recognizeCapture } = await import('$lib/ocr');
-        result = await recognizeCapture(captureId);
+        result = await this.read(capture);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`Screenshot OCR failed: ${reason}`);
         if (isCurrent()) {
           // the toolbar asks for this status once it is shown
-          this.captureStatus = { captureId, status: 'error', error: reason };
+          const alternative = this.alternativeEngine(capture);
+          this.captureStatus = { captureId, status: 'error', error: reason, alternative };
           await this.sendToPin({ captureId, error: reason });
           await this.showCaptureToolbar(captureId, false);
         }
@@ -303,7 +311,40 @@ export class Manager {
   }
 
   // pinned capture waiting for recognition and the shortcut that took it
-  private capture: { shortcut: string; appId: string; captureId: number } | null = null;
+  private capture: PinnedCapture | null = null;
+
+  // whether the pin has told the user that the built-in engine stood in for the system one
+  private fallbackNoticed = false;
+
+  /**
+   * Recognize a pinned capture and remember which engines have read it.
+   *
+   * @param capture - pinned capture
+   * @param engine - engine to read it with; the one chosen in settings by default
+   * @returns recognized text and lines
+   */
+  private async read(capture: PinnedCapture, engine?: OcrEngine): Promise<OcrResult> {
+    // load OCR clients only when a region has been captured
+    const { recognizeCapture, selectedOcrEngine } = await import('$lib/ocr');
+    const used = engine ?? (await selectedOcrEngine());
+    capture.tried.push(used);
+    const result = await recognizeCapture(capture.captureId, used);
+    // the system engine is unavailable, so the built-in one read the capture instead
+    if (result.fallback) {
+      capture.tried.push('paddle_builtin');
+    }
+    return result;
+  }
+
+  /**
+   * Find an engine to offer after the capture was read without text or failed.
+   *
+   * @param capture - pinned capture
+   * @returns an engine that has not read the capture yet, or null
+   */
+  private alternativeEngine(capture: PinnedCapture): OcrEngine | null {
+    return OCR_ENGINES.find((engine) => !capture.tried.includes(engine)) ?? null;
+  }
 
   // capture currently being recognized
   private recognizingCapture: number | null = null;
@@ -344,11 +385,13 @@ export class Manager {
   /**
    * Recognize a pinned capture and match the shortcut rules against its text.
    *
-   * Lines go to the pin window; status and matched rules go to the docked toolbar.
+   * Lines go to the pin window; status and matched rules go to the docked toolbar. An empty or
+   * failed reading offers the toolbar an engine that has not read the capture yet.
    *
    * @param captureId - pinned capture to recognize
+   * @param engine - engine to read it with; the one chosen in settings by default
    */
-  private async recognizeCapture(captureId: number): Promise<void> {
+  private async recognizeCapture(captureId: number, engine?: OcrEngine): Promise<void> {
     const capture = this.capture;
     if (capture?.captureId !== captureId || this.recognizingCapture === captureId) {
       return;
@@ -370,15 +413,13 @@ export class Manager {
       await this.sendToPin({ captureId, recognizing: true });
       let result: OcrResult;
       try {
-        // load OCR clients only when a region has been captured
-        const { recognizeCapture } = await import('$lib/ocr');
-        result = await recognizeCapture(captureId);
+        result = await this.read(capture, engine);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`Screenshot OCR failed: ${reason}`);
         // a failure for a replaced screenshot must not displace the current one's cached result
         if (isCurrent()) {
-          await report({ status: 'error', error: reason });
+          await report({ status: 'error', error: reason, alternative: this.alternativeEngine(capture) });
           await this.sendToPin({ captureId, error: reason });
         }
         return;
@@ -387,11 +428,16 @@ export class Manager {
         return;
       }
       const recognized = Date.now();
+      // once per launch, the pin says that the built-in engine stood in for the system one
+      const notice = result.fallback && !this.fallbackNoticed ? 'fallback' : null;
+      if (notice) {
+        this.fallbackNoticed = true;
+      }
       // the pin ignores results for a capture it no longer shows
-      await this.sendToPin({ captureId, ...result });
+      await this.sendToPin({ captureId, ...result, ...(notice ? { notice } : {}) });
       const text = result.text;
       if (!text.trim()) {
-        await report({ status: 'empty' });
+        await report({ status: 'empty', alternative: this.alternativeEngine(capture) });
         return;
       }
 

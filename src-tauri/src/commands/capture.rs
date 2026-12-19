@@ -1,4 +1,4 @@
-use super::ocr::{start_recognition, OcrInput, Recognition};
+use super::ocr::{saved_ocr_options, start_recognition, OcrInput, OcrOptions, Recognition};
 use super::pin::{dismiss_pin, is_current_pin, is_pin_open, pin_source_app_id, show_pin};
 use super::tray::localized_message;
 use super::window::monitor_at;
@@ -440,23 +440,6 @@ pub fn start_capture(
     Ok(())
 }
 
-/// The OCR engine and language chosen in settings, as the main window passes them to
-/// `recognize_captured_image`: `system` unless the built-in engine is chosen, and no language
-/// for the user's profile languages.
-fn ocr_settings(app: &AppHandle) -> (String, Option<String>) {
-    let store = app.store(SETTINGS_STORE).ok();
-    let setting = |key: &str| {
-        let value = store.as_ref()?.get(key)?;
-        value.as_str().map(str::to_string)
-    };
-    let engine = match setting("ocrEngine").as_deref() {
-        Some("paddle_builtin") => "paddle_builtin",
-        _ => "system",
-    };
-    let language = setting("ocrLanguage").filter(|language| !language.is_empty());
-    (engine.to_string(), language)
-}
-
 /// Whether the main window recognizes a capture as soon as it is pinned: always for a Quick
 /// Mode shortcut, and with "Recognize on Capture" (on by default) for one in Pin Mode.
 fn recognizes_on_release(app: &AppHandle, shortcut: &str) -> bool {
@@ -485,10 +468,8 @@ fn recognizes_immediately(
 
 /// Load the selected OCR engine's models in the background, e.g. while the user selects a region.
 pub fn warm_up_ocr_engine(app: &AppHandle) {
-    let (engine, language) = ocr_settings(app);
-    tauri::async_runtime::spawn_blocking(move || {
-        super::ocr::warm_up_ocr(&engine, language.as_deref())
-    });
+    let options = saved_ocr_options(app);
+    tauri::async_runtime::spawn_blocking(move || super::ocr::warm_up_ocr(&options));
 }
 
 /// Explain a failed screen grab in the interface language, followed by its cause.
@@ -683,11 +664,11 @@ async fn pin_selection(
     // the pin has painted and the main window has asked; engines that read pixels need not
     // wait for the PNG either
     let mut recognition = None;
-    let settings = recognizes_on_release(app, &shortcut).then(|| ocr_settings(app));
-    if let Some((engine, language)) = &settings {
-        if !OcrInput::needs_png(engine) {
+    let options = recognizes_on_release(app, &shortcut).then(|| saved_ocr_options(app));
+    if let Some(options) = &options {
+        if !OcrInput::needs_png(&options.engine) {
             let input = OcrInput::Pixels(pixels.clone());
-            recognition = Some(start_recognition(capture_id, engine, language, input));
+            recognition = Some(start_recognition(capture_id, options, input));
         }
     }
     let encoding = pixels.clone();
@@ -698,10 +679,10 @@ async fn pin_selection(
     .await
     .map_err(|e| e.to_string())??;
     let png = Arc::new(png);
-    if let Some((engine, language)) = &settings {
+    if let Some(options) = &options {
         if recognition.is_none() {
             let input = OcrInput::Png(png.clone());
-            recognition = Some(start_recognition(capture_id, engine, language, input));
+            recognition = Some(start_recognition(capture_id, options, input));
         }
     }
 
@@ -774,18 +755,17 @@ pub(crate) fn captured_image(capture_id: u64) -> Result<CapturedImage, AppError>
 }
 
 /// Get the image of a pinned capture, and the recognition started when it was released if that
-/// used the given engine and language. The recognition is handed out once, so asking again,
-/// such as to retry after a failure, recognizes the capture anew.
+/// read it with the given options. The recognition is handed out once, so asking again, such
+/// as to retry after a failure, recognizes the capture anew.
 pub(crate) fn take_capture_recognition(
     capture_id: u64,
-    engine: &str,
-    language: Option<&str>,
+    options: &OcrOptions,
 ) -> Result<(CapturedImage, Option<Recognition>), AppError> {
     match CAPTURED_IMAGE.lock()?.as_mut() {
         Some(pinned) if pinned.id == capture_id => {
             let recognition = pinned
                 .recognition
-                .take_if(|recognition| recognition.reads_with(engine, language));
+                .take_if(|recognition| recognition.reads_with(options));
             Ok((pinned.image.clone(), recognition))
         }
         _ => Err("This screenshot is no longer pinned".into()),

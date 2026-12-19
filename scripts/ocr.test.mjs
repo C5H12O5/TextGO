@@ -133,9 +133,12 @@ function managerFixture() {
     }
     return rules;
   };
-  const recognition = (captureId) => {
-    if (!recognitions.has(captureId)) recognitions.set(captureId, deferred());
-    return recognitions.get(captureId);
+  // one pending reading per capture and engine; the system engine is the one chosen in settings
+  const readings = [];
+  const recognition = (captureId, engine = 'system') => {
+    const key = `${captureId}/${engine}`;
+    if (!recognitions.has(key)) recognitions.set(key, deferred());
+    return recognitions.get(key);
   };
 
   const modules = {
@@ -145,7 +148,13 @@ function managerFixture() {
       matchAll: async (text, rules) => match(rules),
       matchOne: async (text, rules) => (await match(rules))[0] ?? null
     },
-    '$lib/ocr': { recognizeCapture: (captureId) => recognition(captureId).promise },
+    '$lib/ocr': {
+      selectedOcrEngine: async () => 'system',
+      recognizeCapture: (captureId, engine) => {
+        readings.push([captureId, engine]);
+        return recognition(captureId, engine).promise;
+      }
+    },
     '@tauri-apps/api/core': { invoke: async (command, args) => calls.push({ command, args: plain(args) }) },
     '@tauri-apps/api/event': {
       listen: async (event, handler) => listeners.set(event, handler),
@@ -170,6 +179,7 @@ function managerFixture() {
     constants,
     nextMatchGate,
     recognition,
+    readings,
     // deliver a native event the way Tauri calls a registered listener
     emit: (event, payload) => listeners.get(event)?.({ event, payload }),
     runTimers: async () => {
@@ -317,6 +327,83 @@ test('OCR captures skip saved copy, cut and paste rules; keyboard selections kee
   );
 });
 
+const captureStatuses = (f) =>
+  f.emits.filter(([target, event]) => target === 'toolbar' && event === 'capture-ocr').map(([, , payload]) => payload);
+const pinPayloads = (f) =>
+  f.emits.filter(([target, event]) => target === 'pin' && event === 'pin-ocr').map(([, , payload]) => payload);
+
+test('an empty or failed reading offers the engine that has not read the capture yet', async () => {
+  for (const outcome of ['empty', 'error']) {
+    const f = managerFixture();
+    f.stores.shortcuts.current[OCR_SHORTCUT] = { mode: 'toolbar', rules: [ordinaryRule(OCR_SHORTCUT)], ocr: true };
+    f.stores.ocrAutoRecognize.current = true;
+    await flush();
+
+    const capture = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+    await flush();
+    if (outcome === 'empty') f.recognition(1).resolve({ text: ' ', lines: [] });
+    else f.recognition(1).reject('system failed');
+    await capture;
+    assert.deepEqual(captureStatuses(f).at(-1).alternative, 'paddle_builtin', outcome);
+
+    // the toolbar asks for it; once both engines have read the capture, none is offered
+    const retry = f.emit('ocr-recognize', { captureId: 1, engine: 'paddle_builtin' });
+    await flush();
+    f.recognition(1, 'paddle_builtin').reject('built-in failed');
+    await retry;
+    assert.deepEqual(
+      f.readings,
+      [
+        [1, 'system'],
+        [1, 'paddle_builtin']
+      ],
+      outcome
+    );
+    assert.deepEqual(
+      captureStatuses(f).at(-1),
+      { captureId: 1, status: 'error', error: 'built-in failed', alternative: null },
+      outcome
+    );
+    assert.equal(f.errors.filter(([message]) => !message.startsWith('Screenshot OCR failed')).length, 0);
+  }
+});
+
+test('a Quick Mode failure offers the other engine in the toolbar it shows', async () => {
+  const f = managerFixture();
+  f.stores.shortcuts.current[OCR_SHORTCUT] = { mode: 'quiet', rules: [], ocr: true };
+  await flush();
+  const capture = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+  await flush();
+  f.recognition(1).reject('system failed');
+  await capture;
+  f.emits.length = 0;
+  await f.emit('capture-status-request', { captureId: 1 });
+  assert.deepEqual(captureStatuses(f), [
+    { captureId: 1, status: 'error', error: 'system failed', alternative: 'paddle_builtin' }
+  ]);
+});
+
+test('the built-in engine standing in for the system one is noticed once and offers no other engine', async () => {
+  const f = managerFixture();
+  f.stores.shortcuts.current[OCR_SHORTCUT] = { mode: 'toolbar', rules: [], ocr: true };
+  f.stores.ocrAutoRecognize.current = true;
+  await flush();
+
+  const first = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+  await flush();
+  f.recognition(1).resolve({ text: '', lines: [], fallback: true });
+  await first;
+  assert.equal(pinPayloads(f).at(-1).notice, 'fallback');
+  assert.equal(captureStatuses(f).at(-1).alternative, null);
+
+  const second = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 2 });
+  await flush();
+  f.recognition(2).resolve({ text: 'text', lines: [], fallback: true });
+  await second;
+  assert.equal(pinPayloads(f).at(-1).captureId, 2);
+  assert.equal('notice' in pinPayloads(f).at(-1), false);
+});
+
 // ---------------------------------------------------------------------------------------------
 // Toolbar: the real setup, preview loading, action execution and listeners of the toolbar page
 // ---------------------------------------------------------------------------------------------
@@ -419,7 +506,7 @@ test('P1-4: previews finishing in reverse order cannot replace the newer capture
   await doneA;
 
   assert.deepEqual(f.state(), {
-    capture: { captureId: 2, status: 'done', error: '' },
+    capture: { captureId: 2, status: 'done', error: '', alternative: null },
     selection: 'text B',
     actions: ['preview B']
   });
@@ -467,7 +554,7 @@ function dockedToolbar(onClosePin) {
   });
   Object.assign(f.context, {
     docked: true,
-    capture: { captureId: 7, status: 'done', error: '' },
+    capture: { captureId: 7, status: 'done', error: '', alternative: null },
     selection: 'recognized',
     selectionRequestId: 3
   });

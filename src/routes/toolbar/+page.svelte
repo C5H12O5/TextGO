@@ -39,7 +39,7 @@
     toolbarPosition,
     toolbarSize
   } from '$lib/stores.svelte';
-  import type { AnnotationTool, Rule, WindowPlacement } from '$lib/types';
+  import type { AnnotationTool, OcrEngine, Rule, WindowPlacement } from '$lib/types';
   import { invoke } from '@tauri-apps/api/core';
   import { LogicalPosition, LogicalSize } from '@tauri-apps/api/dpi';
   import { emitTo, listen } from '@tauri-apps/api/event';
@@ -50,6 +50,7 @@
   import { memoize } from 'es-toolkit/function';
   import type { IconComponentProps } from 'phosphor-svelte';
   import ArrowLeftIcon from 'phosphor-svelte/lib/ArrowLeftIcon';
+  import ArrowsClockwiseIcon from 'phosphor-svelte/lib/ArrowsClockwiseIcon';
   import CodeIcon from 'phosphor-svelte/lib/CodeIcon';
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
   import LineVerticalIcon from 'phosphor-svelte/lib/LineVerticalIcon';
@@ -91,11 +92,13 @@
   // whether the toolbar is docked below a pinned screenshot OCR capture
   let docked = $state(false);
 
-  // pinned screenshot this toolbar belongs to and its recognition state
+  // pinned screenshot this toolbar belongs to and its recognition state; after an empty or failed
+  // reading, the main window may offer an engine that has not read it yet
   type CaptureState = {
     captureId: number;
     status: 'idle' | 'recognizing' | 'done' | 'empty' | 'error';
     error: string;
+    alternative: OcrEngine | null;
   };
   let capture: CaptureState | null = $state(null);
 
@@ -367,7 +370,8 @@
       capture = {
         captureId: data.capture.captureId,
         status: data.capture.recognize ? 'recognizing' : 'idle',
-        error: ''
+        error: '',
+        alternative: null
       };
       actions = [];
       selection = '';
@@ -609,15 +613,52 @@
     }
     await selectTool(null);
     if (capture.status === 'idle' || capture.status === 'error') {
-      capture.status = 'recognizing';
-      capture.error = '';
-      await resizeToolbar(false, true);
-      try {
-        await emitTo('main', 'ocr-recognize', { captureId: capture.captureId });
-      } catch (error) {
-        console.error(`Failed to request recognition: ${error}`);
-      }
+      await requestRecognition();
     }
+  }
+
+  /**
+   * Read the capture again with the engine the main window offered after an empty or failed reading.
+   */
+  async function handleAlternativeButton() {
+    if (!capture?.alternative) {
+      return;
+    }
+    await selectTool(null);
+    await requestRecognition(capture.alternative);
+  }
+
+  /**
+   * Ask the main window to recognize the capture, showing progress meanwhile.
+   *
+   * @param engine - engine to read it with; the one chosen in settings by default
+   */
+  async function requestRecognition(engine?: OcrEngine) {
+    if (!capture) {
+      return;
+    }
+    capture.status = 'recognizing';
+    capture.error = '';
+    capture.alternative = null;
+    await resizeToolbar(false, true);
+    try {
+      await emitTo('main', 'ocr-recognize', { captureId: capture.captureId, engine });
+    } catch (error) {
+      console.error(`Failed to request recognition: ${error}`);
+    }
+  }
+
+  /**
+   * Name an OCR engine as the settings do on this system.
+   *
+   * @param engine - OCR engine
+   * @returns engine name
+   */
+  function engineName(engine: OcrEngine): string {
+    if (engine === 'paddle_builtin') {
+      return m.ocr_engine_paddle();
+    }
+    return osType === 'macos' ? m.ocr_engine_vision() : m.ocr_engine_windows();
   }
 
   /**
@@ -1035,8 +1076,9 @@
       rules?: Rule[];
       selection?: string;
       error?: string;
+      alternative?: OcrEngine | null;
     }>('capture-ocr', async (event) => {
-      const { captureId, status, rules, selection: text, error } = event.payload;
+      const { captureId, status, rules, selection: text, error, alternative } = event.payload;
       if (!capture || capture.captureId !== captureId) {
         return;
       }
@@ -1056,6 +1098,7 @@
       }
       capture.status = status;
       capture.error = error ?? '';
+      capture.alternative = alternative ?? null;
       await resizeToolbar(false, true);
     });
     const unlistenAnnotations = listen<{ captureId: number; count: number }>('pin-annotations', (event) => {
@@ -1176,6 +1219,9 @@
             onpointerleave={() => previewRecognizedText(false)}
           >
             {@render ocrButton(capture)}
+            {#if capture.alternative && (capture.status === 'empty' || capture.status === 'error')}
+              {@render alternativeButton(capture.alternative)}
+            {/if}
             {@render copyTextButton(capture)}
             {#each visibleActions as action (action.id)}
               {@render actionButton(action)}
@@ -1268,6 +1314,22 @@
     onclick={() => copyCapture('text')}
   >
     <CaptureIcon name="copy-text" class="size-4.5" />
+  </button>
+{/snippet}
+
+{#snippet alternativeButton(engine: OcrEngine)}
+  <button
+    class="flex shrink-0 cursor-pointer items-center gap-0.5 px-1.75 transition-colors"
+    class:hover:bg-btn-hover={hoverEnabled}
+    class:hover:text-primary={hoverEnabled}
+    style:background-image={actionBackgroundStyle}
+    title={m.ocr_try_engine({ engine: engineName(engine) })}
+    onclick={handleAlternativeButton}
+  >
+    <span class="flex size-4.5 shrink-0 items-center justify-center">
+      <ArrowsClockwiseIcon class="size-4.5" />
+    </span>
+    <span class="max-w-30 truncate text-xs font-[450]">{m.ocr_try_engine({ engine: engineName(engine) })}</span>
   </button>
 {/snippet}
 

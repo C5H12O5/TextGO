@@ -1,37 +1,83 @@
 use super::capture::{captured_image, take_capture_recognition, CaptureTimeline, CapturedImage};
 use super::tray::localized_message;
 use crate::error::AppError;
+use crate::SETTINGS_STORE;
 use image::RgbaImage;
 use log::{debug, warn};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
+use tauri_plugin_store::StoreExt;
 use tokio::sync::watch;
 
 mod layout;
 
+use layout::LineEnd;
+
 // small image of text; recognizing it once makes an engine load its models
 const WARM_UP_IMAGE: &[u8] = include_bytes!("../../models/ocr-warm-up.png");
 
-// engines that have already been warmed up in this process
-static SYSTEM_WARMED: AtomicBool = AtomicBool::new(false);
+// engines that have already been warmed up in this process; Apple Vision loads its models again
+// for other languages, so the system engine keeps the options it was warmed up with
+static SYSTEM_WARMED: Mutex<Option<OcrOptions>> = Mutex::new(None);
 static BUILTIN_WARMED: AtomicBool = AtomicBool::new(false);
 
 // no installed language has Windows OCR support; shown to the user in the interface language
 const WINDOWS_OCR_UNAVAILABLE: &str =
     "Windows OCR is unavailable. Install an OCR-capable language in Windows Settings > Time & language.";
 
-/// A language Windows OCR can recognize.
+/// A language the system OCR engine can recognize.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OcrLanguage {
     /// BCP-47 tag, such as `zh-Hans-CN`
     pub tag: String,
-    /// name in the Windows display language
+    /// name in the Windows display language; Apple Vision languages are named by their tags
     pub name: String,
+}
+
+/// How a capture is read: the engine, the language it reads first and Apple Vision's options.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OcrOptions {
+    /// `system` (Apple Vision / Windows.Media.Ocr) or `paddle_builtin` (bundled PP-OCRv6 models)
+    pub engine: String,
+    /// BCP-47 tag of the language to read: Windows OCR reads only it, and Apple Vision reads it
+    /// before English instead of detecting the language. Without one, Windows OCR uses the
+    /// user's profile languages and Apple Vision detects the language.
+    pub language: Option<String>,
+    /// Whether Apple Vision uses its fast recognition level, which reads Latin-script languages only
+    pub fast: bool,
+}
+
+impl Default for OcrOptions {
+    fn default() -> Self {
+        Self {
+            engine: "system".into(),
+            language: None,
+            fast: false,
+        }
+    }
+}
+
+/// OCR options saved in settings, as the main window passes the engine and language to
+/// `recognize_captured_image`: `system` unless the built-in engine is chosen, and no language
+/// for the user's profile languages or automatic detection.
+pub(crate) fn saved_ocr_options(app: &AppHandle) -> OcrOptions {
+    let store = app.store(SETTINGS_STORE).ok();
+    let setting = |key: &str| store.as_ref()?.get(key);
+    let text = |key: &str| setting(key)?.as_str().map(str::to_string);
+    let engine = match text("ocrEngine").as_deref() {
+        Some("paddle_builtin") => "paddle_builtin",
+        _ => "system",
+    };
+    OcrOptions {
+        engine: engine.to_string(),
+        language: text("ocrLanguage").filter(|language| !language.is_empty()),
+        fast: text("ocrRecognitionLevel").as_deref() == Some("fast"),
+    }
 }
 
 /// A recognized text line and where it appears in the captured image.
@@ -49,6 +95,10 @@ pub struct OcrLine {
     /// What follows the line in the recognized text: a space or nothing between fragments of
     /// a row, a line break at the end of one, and nothing after the last line
     pub separator: String,
+    /// How the line ends in the layout, which decides its separator in each way of writing
+    /// the text
+    #[serde(skip)]
+    end: LineEnd,
 }
 
 impl OcrLine {
@@ -63,6 +113,7 @@ impl OcrLine {
             height,
             angle: 0.0,
             separator: String::new(),
+            end: LineEnd::default(),
         }
     }
 
@@ -83,6 +134,7 @@ impl OcrLine {
             // ignore the jitter of nearly horizontal detection boxes
             angle: if angle.abs() < 1.0 { 0.0 } else { angle },
             separator: String::new(),
+            end: LineEnd::default(),
         }
     }
 }
@@ -241,15 +293,14 @@ fn decode_png(png: &[u8]) -> Result<RgbaImage, AppError> {
 /// can wait for.
 #[derive(Clone)]
 pub(crate) struct Recognition {
-    engine: String,
-    language: Option<String>,
+    options: OcrOptions,
     result: watch::Receiver<Option<Result<OcrResult, AppError>>>,
 }
 
 impl Recognition {
     /// Whether this recognition reads the capture the way the given request would.
-    pub fn reads_with(&self, engine: &str, language: Option<&str>) -> bool {
-        self.engine == engine && self.language.as_deref() == language
+    pub fn reads_with(&self, options: &OcrOptions) -> bool {
+        self.options == *options
     }
 
     /// Whether the recognition has ended.
@@ -275,21 +326,19 @@ impl Recognition {
 /// Start recognizing a capture in the background and log its timeline when it ends.
 pub(crate) fn start_recognition(
     capture_id: u64,
-    engine: &str,
-    language: &Option<String>,
+    options: &OcrOptions,
     input: OcrInput,
 ) -> Recognition {
     let (sender, result) = watch::channel(None);
     let recognition = Recognition {
-        engine: engine.to_string(),
-        language: language.clone(),
+        options: options.clone(),
         result,
     };
-    let (engine, language) = (engine.to_string(), language.clone());
+    let options = options.clone();
     let started = Instant::now();
     tauri::async_runtime::spawn_blocking(move || {
         let mut stages = Stages::default();
-        let result = recognize(&engine, language.as_deref(), &input, &mut stages);
+        let result = recognize(&options, &input, &mut stages);
         let times = (started, Instant::now());
         let timeline = captured_image(capture_id)
             .ok()
@@ -300,7 +349,7 @@ pub(crate) fn start_recognition(
                 capture_id,
                 timeline.as_ref(),
                 times,
-                &engine,
+                &options.engine,
                 &stages,
                 &result
             )
@@ -316,12 +365,11 @@ pub(crate) fn start_recognition(
 /// The system engine is replaced by the built-in one where it is unavailable, and the result
 /// says so.
 fn recognize(
-    engine: &str,
-    language: Option<&str>,
+    options: &OcrOptions,
     input: &OcrInput,
     stages: &mut Stages,
 ) -> Result<OcrResult, AppError> {
-    match engine {
+    match options.engine.as_str() {
         "system" if !system_available() => {
             debug!("The system OCR engine is unavailable, using the built-in one");
             let pixels = input.pixels(stages)?;
@@ -329,7 +377,7 @@ fn recognize(
             result.fallback = true;
             Ok(result)
         }
-        "system" => recognize_system(input, language, stages),
+        "system" => recognize_system(input, options, stages),
         "paddle_builtin" => {
             let pixels = input.pixels(stages)?;
             builtin::recognize_pixels(&pixels, stages)
@@ -353,21 +401,28 @@ fn system_available() -> bool {
 /// Recognize text in a pinned capture.
 ///
 /// `engine` is `system` (Apple Vision / Windows.Media.Ocr) or `paddle_builtin` (bundled PP-OCRv6 models).
-/// `language` is the BCP-47 tag Windows OCR reads; without one, or when it is no longer installed,
-/// Windows uses the user's profile languages. Other engines choose languages themselves.
+/// `language` is the BCP-47 tag the system engine reads first; without one, or when it can no
+/// longer be read, Windows uses the user's profile languages and Apple Vision detects the
+/// language. Apple Vision's other options come from settings. With `merge_lines`, the lines of
+/// each paragraph are written on one line of text.
 /// Fails if `capture_id` is no longer pinned, so results never belong to another screenshot.
 ///
-/// The first request for the engine and language the capture started being recognized with
-/// when its selection was released gets that result; others recognize the capture anew.
+/// The first request that reads the capture the way it started being recognized when its
+/// selection was released gets that result; others recognize the capture anew.
 #[tauri::command]
 pub async fn recognize_captured_image(
     app: AppHandle,
     engine: String,
     capture_id: u64,
     language: Option<String>,
+    merge_lines: Option<bool>,
 ) -> Result<OcrResult, AppError> {
-    let language = language.filter(|language| !language.is_empty());
-    let (captured, started) = take_capture_recognition(capture_id, &engine, language.as_deref())?;
+    let options = OcrOptions {
+        engine,
+        language: language.filter(|language| !language.is_empty()),
+        ..saved_ocr_options(&app)
+    };
+    let (captured, started) = take_capture_recognition(capture_id, &options)?;
     let recognition = match started {
         Some(recognition) => {
             let requested = ms(captured.timeline.released.elapsed());
@@ -380,14 +435,18 @@ pub async fn recognize_captured_image(
             recognition
         }
         None => {
-            let input = OcrInput::of(&captured, &engine);
-            start_recognition(capture_id, &engine, &language, input)
+            let input = OcrInput::of(&captured, &options.engine);
+            start_recognition(capture_id, &options, input)
         }
     };
-    recognition
+    let mut result = recognition
         .finish()
         .await
-        .map_err(|error| localize_error(&app, error))
+        .map_err(|error| localize_error(&app, error))?;
+    if merge_lines.unwrap_or(false) {
+        result.merge_paragraphs();
+    }
+    Ok(result)
 }
 
 /// Show a failure the user can fix in the interface language; others keep their English details.
@@ -399,47 +458,69 @@ fn localize_error(app: &AppHandle, error: AppError) -> AppError {
     localized_message(app, key).map_or(error, AppError::from)
 }
 
-/// List the languages Windows OCR can recognize on this system; empty on other systems.
+/// List the languages the system OCR engine can recognize: those installed for Windows OCR, or
+/// those Apple Vision reads at the accurate or, with `fast`, the fast recognition level, named
+/// by their tags.
 #[tauri::command]
-pub async fn get_ocr_languages() -> Result<Vec<OcrLanguage>, AppError> {
+pub async fn get_ocr_languages(fast: Option<bool>) -> Result<Vec<OcrLanguage>, AppError> {
     #[cfg(target_os = "windows")]
     {
+        let _ = fast;
         tauri::async_runtime::spawn_blocking(winrt::languages)
             .await
             .map_err(|e| e.to_string())?
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
+        let fast = fast.unwrap_or(false);
+        tauri::async_runtime::spawn_blocking(move || vision::languages(fast))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = fast;
         Ok(Vec::new())
     }
 }
 
 /// Recognize a sample image once so the engine's models are loaded before the first capture.
 ///
-/// Apple Vision needs 10-20 seconds for this on Intel Macs. Blocks the calling thread and
-/// does nothing if the engine has already been warmed up.
-pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
+/// Apple Vision needs 10-20 seconds for this on Intel Macs, and 8-10 seconds again whenever
+/// its languages change. Blocks the calling thread and does nothing if
+/// the engine has already been warmed up with these options.
+pub fn warm_up_ocr(options: &OcrOptions) {
     // captures are read with the built-in engine where the system one is unavailable
-    let engine = match engine {
+    let engine = match options.engine.as_str() {
         "system" if !system_available() => "paddle_builtin",
         engine => engine,
     };
-    let warmed = if engine == "paddle_builtin" {
-        &BUILTIN_WARMED
-    } else {
-        &SYSTEM_WARMED
+    let options = OcrOptions {
+        engine: engine.to_string(),
+        ..options.clone()
     };
-    if warmed.swap(true, Ordering::Relaxed) {
+    let builtin = engine == "paddle_builtin";
+    let system_warmed = || SYSTEM_WARMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let warmed = if builtin {
+        BUILTIN_WARMED.swap(true, Ordering::Relaxed)
+    } else {
+        system_warmed().replace(options.clone()).as_ref() == Some(&options)
+    };
+    if warmed {
         return;
     }
     let started = Instant::now();
     let input = OcrInput::Png(Arc::new(WARM_UP_IMAGE.to_vec()));
-    let result = recognize(engine, language, &input, &mut Stages::default());
+    let result = recognize(&options, &input, &mut Stages::default());
     match result {
         Ok(_) => debug!("Warmed up {} OCR in {:?}", engine, started.elapsed()),
         Err(error) => {
             // let the next capture try again
-            warmed.store(false, Ordering::Relaxed);
+            if builtin {
+                BUILTIN_WARMED.store(false, Ordering::Relaxed);
+            } else {
+                system_warmed().take();
+            }
             warn!("Failed to warm up {} OCR: {}", engine, error);
         }
     }
@@ -448,20 +529,18 @@ pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
 /// Recognize text with the operating system's OCR engine, recording its steps in `stages`.
 fn recognize_system(
     input: &OcrInput,
-    language: Option<&str>,
+    options: &OcrOptions,
     stages: &mut Stages,
 ) -> Result<OcrResult, AppError> {
     #[cfg(target_os = "macos")]
     {
-        // Vision detects the language among the ones it supports
-        let _ = language;
         let png = input.png(stages)?;
-        stages.time("vision", || vision::recognize(&png))
+        stages.time("vision", || vision::recognize(&png, options))
     }
     #[cfg(target_os = "windows")]
     {
         let pixels = input.pixels(stages)?;
-        winrt::recognize(&pixels, language, stages)
+        winrt::recognize(&pixels, options.language.as_deref(), stages)
     }
 }
 
@@ -1140,9 +1219,41 @@ fn png_size(image: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+// languages Apple Vision reads, in priority order, when none is chosen; filtered by what the
+// current macOS supports at the recognition level
+#[cfg(any(target_os = "macos", test))]
+const PREFERRED_LANGUAGES: &[&str] = &[
+    "zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES", "pt-BR", "ru-RU",
+];
+
+// Apple Vision pairs other languages, Chinese among them, with English only
+#[cfg(any(target_os = "macos", test))]
+const ENGLISH: &str = "en-US";
+
+/// Languages for Apple Vision to read in priority order, and whether it should detect the
+/// language among them: the chosen language, then English, when Vision supports it; otherwise
+/// the preferred languages it supports.
+#[cfg(any(target_os = "macos", test))]
+fn vision_languages(supported: &[String], chosen: Option<&str>) -> (Vec<String>, bool) {
+    let supports = |language: &str| supported.iter().any(|s| s == language);
+    if let Some(chosen) = chosen.filter(|chosen| supports(chosen)) {
+        let mut languages = vec![chosen.to_string()];
+        if chosen != ENGLISH && supports(ENGLISH) {
+            languages.push(ENGLISH.to_string());
+        }
+        return (languages, false);
+    }
+    let preferred = PREFERRED_LANGUAGES
+        .iter()
+        .filter(|language| supports(language))
+        .map(|language| language.to_string())
+        .collect();
+    (preferred, true)
+}
+
 #[cfg(target_os = "macos")]
 mod vision {
-    use super::{OcrLine, OcrResult};
+    use super::{OcrLanguage, OcrLine, OcrOptions, OcrResult};
     use crate::error::AppError;
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::AnyObject;
@@ -1153,54 +1264,79 @@ mod vision {
         VNRequestTextRecognitionLevel,
     };
 
-    // preferred recognition languages, filtered by what the current macOS supports
-    const PREFERRED_LANGUAGES: &[&str] = &[
-        "zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES", "pt-BR",
-        "ru-RU",
-    ];
+    /// Create a text request at the fast or accurate recognition level.
+    fn text_request(fast: bool) -> Retained<VNRecognizeTextRequest> {
+        let request = VNRecognizeTextRequest::new();
+        request.setRecognitionLevel(if fast {
+            VNRequestTextRecognitionLevel::Fast
+        } else {
+            VNRequestTextRecognitionLevel::Accurate
+        });
+        request
+    }
+
+    /// Languages a request can read at its recognition level.
+    fn supported_languages(request: &VNRecognizeTextRequest) -> Result<Vec<String>, AppError> {
+        // the instance query exists from macOS 12; calling it on macOS 11 raises an
+        // Objective-C exception, so older systems ask the class for this revision instead
+        let supported = if available!(macos = 12.0) {
+            // SAFETY: the request is fully initialized and not shared across threads
+            unsafe { request.supportedRecognitionLanguagesAndReturnError() }
+        } else {
+            // SAFETY: plain class query with the level and revision this request uses
+            #[allow(deprecated)]
+            unsafe {
+                VNRecognizeTextRequest::supportedRecognitionLanguagesForTextRecognitionLevel_revision_error(
+                    request.recognitionLevel(),
+                    request.revision(),
+                )
+            }
+        };
+        supported
+            .map(|languages| languages.iter().map(|l| l.to_string()).collect())
+            .map_err(|error| error.localizedDescription().to_string().into())
+    }
+
+    /// Languages Vision reads at the fast or accurate recognition level, named by their tags.
+    pub fn languages(fast: bool) -> Result<Vec<OcrLanguage>, AppError> {
+        autoreleasepool(|_| {
+            let languages = supported_languages(&text_request(fast))?;
+            Ok(languages
+                .into_iter()
+                .map(|tag| OcrLanguage {
+                    name: tag.clone(),
+                    tag,
+                })
+                .collect())
+        })
+    }
 
     /// Recognize text with Apple's Vision framework.
-    pub fn recognize(image: &[u8]) -> Result<OcrResult, AppError> {
+    pub fn recognize(image: &[u8], options: &OcrOptions) -> Result<OcrResult, AppError> {
         autoreleasepool(|_| {
             let data = NSData::with_bytes(image);
-            let options = NSDictionary::<VNImageOption, AnyObject>::new();
+            let image_options = NSDictionary::<VNImageOption, AnyObject>::new();
             let handler = VNImageRequestHandler::initWithData_options(
                 VNImageRequestHandler::alloc(),
                 &data,
-                &options,
+                &image_options,
             );
 
-            let request = VNRecognizeTextRequest::new();
-            request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+            let request = text_request(options.fast);
             request.setUsesLanguageCorrection(true);
-            // the instance query exists from macOS 12; calling it on macOS 11 raises an
-            // Objective-C exception, so older systems ask the class for this revision instead
-            let supported = if available!(macos = 12.0) {
-                // SAFETY: the request is fully initialized and not shared across threads
-                unsafe { request.supportedRecognitionLanguagesAndReturnError() }
-            } else {
-                // SAFETY: plain class query with the level and revision this request uses
-                #[allow(deprecated)]
-                unsafe {
-                    VNRecognizeTextRequest::supportedRecognitionLanguagesForTextRecognitionLevel_revision_error(
-                        VNRequestTextRecognitionLevel::Accurate,
-                        request.revision(),
-                    )
-                }
-            };
-            if let Ok(supported) = supported {
-                let supported: Vec<String> = supported.iter().map(|l| l.to_string()).collect();
-                let languages: Vec<Retained<NSString>> = PREFERRED_LANGUAGES
+            if let Ok(supported) = supported_languages(&request) {
+                let (languages, detect) =
+                    super::vision_languages(&supported, options.language.as_deref());
+                let languages: Vec<Retained<NSString>> = languages
                     .iter()
-                    .filter(|language| supported.iter().any(|s| s == *language))
                     .map(|language| NSString::from_str(language))
                     .collect();
                 if !languages.is_empty() {
                     request.setRecognitionLanguages(&NSArray::from_retained_slice(&languages));
                 }
-            }
-            if available!(macos = 13.0) {
-                request.setAutomaticallyDetectsLanguage(true);
+                if available!(macos = 13.0) {
+                    request.setAutomaticallyDetectsLanguage(detect);
+                }
             }
 
             let base: Retained<VNRequest> =
@@ -1521,11 +1657,21 @@ mod tests {
     #[test]
     fn a_started_recognition_is_shared_only_with_requests_reading_the_same_way() {
         let pixels = Arc::new(decode_png(WARM_UP_IMAGE).unwrap());
+        let options = OcrOptions {
+            engine: "paddle_builtin".into(),
+            ..OcrOptions::default()
+        };
         // capture 0 is never pinned, so the log line has no timeline
-        let recognition = start_recognition(0, "paddle_builtin", &None, OcrInput::Pixels(pixels));
-        assert!(recognition.reads_with("paddle_builtin", None));
-        assert!(!recognition.reads_with("system", None));
-        assert!(!recognition.reads_with("paddle_builtin", Some("en-US")));
+        let recognition = start_recognition(0, &options, OcrInput::Pixels(pixels));
+        assert!(recognition.reads_with(&options));
+        let differ = |change: fn(&mut OcrOptions)| {
+            let mut other = options.clone();
+            change(&mut other);
+            !recognition.reads_with(&other)
+        };
+        assert!(differ(|options| options.engine = "system".into()));
+        assert!(differ(|options| options.language = Some("en-US".into())));
+        assert!(differ(|options| options.fast = true));
 
         let first = tauri::async_runtime::block_on(recognition.clone().finish()).unwrap();
         assert_eq!(first.lines.len(), 3, "{:?}", first.text);
@@ -1561,6 +1707,43 @@ mod tests {
         header.extend_from_slice(&480u32.to_be_bytes());
         assert_eq!(png_size(&header), Some((640, 480)));
         assert_eq!(png_size(b"not a png"), None);
+    }
+
+    #[test]
+    fn vision_reads_the_chosen_language_before_english() {
+        let accurate: Vec<String> = ["en-US", "fr-FR", "zh-Hans", "zh-Hant", "ja-JP", "th-TH"]
+            .map(String::from)
+            .to_vec();
+        let fast: Vec<String> = ["en-US", "fr-FR", "de-DE"].map(String::from).to_vec();
+        assert_eq!(
+            vision_languages(&accurate, Some("zh-Hans")),
+            (vec!["zh-Hans".into(), "en-US".into()], false)
+        );
+        assert_eq!(
+            vision_languages(&accurate, Some("th-TH")),
+            (vec!["th-TH".into(), "en-US".into()], false)
+        );
+        assert_eq!(
+            vision_languages(&accurate, Some("en-US")),
+            (vec!["en-US".into()], false)
+        );
+        // without a choice, or one the recognition level cannot read, Vision detects the
+        // language among the preferred ones it supports
+        let detected = (
+            vec![
+                "zh-Hans".into(),
+                "zh-Hant".into(),
+                "en-US".into(),
+                "ja-JP".into(),
+                "fr-FR".into(),
+            ],
+            true,
+        );
+        assert_eq!(vision_languages(&accurate, None), detected);
+        assert_eq!(
+            vision_languages(&fast, Some("zh-Hans")),
+            (vec!["en-US".into(), "fr-FR".into(), "de-DE".into()], true)
+        );
     }
 
     #[test]

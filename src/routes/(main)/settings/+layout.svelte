@@ -150,8 +150,10 @@
     cleaned.denoPath = '';
     cleaned.pythonPath = '';
     delete cleaned.popupWindowSize;
-    // OCR languages are installed per Windows system
-    delete cleaned.ocrLanguage;
+    // OCR languages are installed per Windows system, and Apple Vision's options apply to macOS only
+    for (const key of ['ocrLanguage', 'ocrRecognitionLevel']) {
+      delete cleaned[key];
+    }
 
     for (const key of ['autoStart', 'accessibility']) {
       if (Object.hasOwn(currentSettings, key)) {
