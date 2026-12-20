@@ -284,8 +284,9 @@ fn report_screen_recording_required(app: &AppHandle) {
         message,
         MessageDialogButtons::OkCancelCustom(open, cancel),
         |open| {
+            // asking first puts TextGO on the Screen Recording list, so there is a switch to turn on
             if open {
-                let _ = super::permission::open_screen_recording_settings();
+                let _ = super::permission::open_screen_recording();
             }
         },
     );

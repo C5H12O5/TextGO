@@ -84,12 +84,6 @@ pub fn has_screen_recording_access() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
-/// Open the same settings page from the OCR alert and the explicit permission request.
-#[cfg(target_os = "macos")]
-pub(super) fn open_screen_recording_settings() -> Result<(), AppError> {
-    open_privacy_settings("Privacy_ScreenCapture")
-}
-
 /// Check if the application may capture the screen for screenshot OCR.
 #[tauri::command]
 pub fn check_screen_recording() -> bool {
@@ -106,13 +100,15 @@ pub fn check_screen_recording() -> bool {
 }
 
 /// Ask for screen recording permission and open its settings page.
+///
+/// Used by the general settings page and the screenshot OCR alert.
 #[tauri::command]
 pub fn open_screen_recording() -> Result<(), AppError> {
     #[cfg(target_os = "macos")]
     {
         // make sure TextGO is listed on the page, where the user turns access on
         unsafe { CGRequestScreenCaptureAccess() };
-        open_screen_recording_settings()
+        open_privacy_settings("Privacy_ScreenCapture")
     }
 
     #[cfg(not(target_os = "macos"))]
