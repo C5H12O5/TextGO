@@ -96,20 +96,6 @@
         class="w-36 select-sm"
       />
     </fieldset>
-    {#if visionEngine}
-      <div class="divider my-0 opacity-60"></div>
-      <fieldset class="flex min-w-0 items-center justify-between gap-1">
-        <Label inline tip={m.ocr_level_explain()} tipPlacement="duplex">{m.ocr_level()}</Label>
-        <Select
-          options={[
-            { value: 'accurate', label: m.ocr_level_accurate() },
-            { value: 'fast', label: m.ocr_level_fast() }
-          ]}
-          bind:value={ocrRecognitionLevel.current}
-          class="w-36 select-sm"
-        />
-      </fieldset>
-    {/if}
     {#if systemEngine}
       <div class="divider my-0 opacity-60"></div>
       <fieldset class="flex min-w-0 items-center justify-between gap-1">
@@ -130,15 +116,29 @@
         />
       </fieldset>
     {/if}
-    <div class="divider my-0 opacity-60"></div>
-    <fieldset class="flex items-center justify-between gap-1">
-      <Label inline tip={m.ocr_merge_lines_explain()} tipPlacement="duplex">{m.ocr_merge_lines()}</Label>
-      <Toggle bind:value={ocrMergeLines.current} />
-    </fieldset>
+    {#if visionEngine}
+      <div class="divider my-0 opacity-60"></div>
+      <fieldset class="flex min-w-0 items-center justify-between gap-1">
+        <Label inline tip={m.ocr_level_explain()} tipPlacement="duplex">{m.ocr_level()}</Label>
+        <Select
+          options={[
+            { value: 'accurate', label: m.ocr_level_accurate() },
+            { value: 'fast', label: m.ocr_level_fast() }
+          ]}
+          bind:value={ocrRecognitionLevel.current}
+          class="w-36 select-sm"
+        />
+      </fieldset>
+    {/if}
     <div class="divider my-0 opacity-60"></div>
     <fieldset class="flex items-center justify-between gap-1">
       <Label inline tip={m.ocr_auto_recognize_explain()} tipPlacement="duplex">{m.ocr_auto_recognize()}</Label>
       <Toggle bind:value={ocrAutoRecognize.current} />
+    </fieldset>
+    <div class="divider my-0 opacity-60"></div>
+    <fieldset class="flex items-center justify-between gap-1">
+      <Label inline tip={m.ocr_merge_lines_explain()} tipPlacement="duplex">{m.ocr_merge_lines()}</Label>
+      <Toggle bind:value={ocrMergeLines.current} />
     </fieldset>
   </Setting>
 </div>
