@@ -11,6 +11,7 @@ import {
   TOOLBAR_POSITION_OFFSET,
   TRIPLE_CLICK_SHORTCUT
 } from '$lib/constants';
+import { PROVIDER_API_KEY_SETTINGS, resolveProviderConflicts } from '$lib/providers';
 import { isSystemTheme, type Theme, type ThemeSetting } from '$lib/theme';
 import type {
   CustomLLMProvider,
@@ -434,3 +435,41 @@ export const providers = persisted<CustomLLMProvider[]>('providers', [], {
   encrypt: (providers) => providers.map((p) => ({ ...p, apiKey: encrypt(p.apiKey) })),
   decrypt: (providers) => providers.map((p) => ({ ...p, apiKey: decrypt(p.apiKey) }))
 });
+
+// rename stored custom providers that collide with built-in ones (DeepSeek became built-in in v1.2.0),
+// once in the main window so other windows pick up the result through the usual store sync
+if (getCurrentWindow().label === 'main') {
+  const apiKeyStores: Record<string, { current: string; ready: Promise<void> }> = {
+    openrouterApiKey,
+    openaiApiKey,
+    anthropicApiKey,
+    geminiApiKey,
+    xaiApiKey,
+    deepseekApiKey
+  };
+  Promise.all([providers.ready, prompts.ready, entries.ready, ...Object.values(apiKeyStores).map((s) => s.ready)])
+    .then(() => {
+      const resolved = resolveProviderConflicts(
+        {
+          providers: $state.snapshot(providers.current),
+          prompts: $state.snapshot(prompts.current),
+          entries: $state.snapshot(entries.current)
+        },
+        (provider) => {
+          const setting = PROVIDER_API_KEY_SETTINGS[provider];
+          return !setting || Boolean(apiKeyStores[setting]?.current.trim());
+        }
+      );
+      if (resolved.providers) {
+        providers.current = resolved.providers as CustomLLMProvider[];
+        console.info('Renamed custom LLM providers that conflict with built-in or other providers.');
+      }
+      if (resolved.prompts) {
+        prompts.current = resolved.prompts as Prompt[];
+      }
+      if (resolved.entries) {
+        entries.current = resolved.entries as Entry[];
+      }
+    })
+    .catch((error) => console.error(`Failed to resolve custom LLM provider names: ${error}`));
+}

@@ -44,6 +44,7 @@ ${m.prompt_variables_tip()}
   import { PROMPT_MARK } from '$lib/constants';
   import type { LLMClient } from '$lib/llm';
   import { NATURAL_CASES } from '$lib/matcher';
+  import { selectableCustomProviders } from '$lib/providers';
   import { updateActionId } from '$lib/shortcut';
   import { Loading } from '$lib/states.svelte';
   import {
@@ -224,6 +225,9 @@ ${m.prompt_variables_tip()}
     ]);
   }
 
+  // custom providers that fit in the dropdown next to built-in ones (option values must be unique)
+  const customProviders = $derived(selectableCustomProviders(providers.current));
+
   /**
    * Pick the first configured provider in display order, falling back to Ollama when none are configured.
    *
@@ -245,7 +249,7 @@ ${m.prompt_variables_tip()}
         return provider;
       }
     }
-    const firstCustom = providers.current.find((p) => p.name.trim() && p.baseUrl.trim() && p.apiKey.trim());
+    const firstCustom = customProviders.find((p) => p.baseUrl.trim() && p.apiKey.trim());
     return firstCustom ? firstCustom.name : DEFAULT_PROVIDER;
   }
 
@@ -273,7 +277,7 @@ ${m.prompt_variables_tip()}
       case 'deepseek':
         return Boolean(deepseekApiKey.current.trim());
       default:
-        return providers.current.some((p) => p.name === provider);
+        return customProviders.some((p) => p.name === provider);
     }
   }
 
@@ -450,7 +454,7 @@ ${m.prompt_variables_tip()}
               { value: 'google', label: 'Google', disabled: !geminiApiKey.current },
               { value: 'xai', label: 'xAI', disabled: !xaiApiKey.current },
               { value: 'deepseek', label: 'DeepSeek', disabled: !deepseekApiKey.current },
-              ...providers.current.map((p) => ({ value: p.name, label: p.name }))
+              ...customProviders.map((p) => ({ value: p.name, label: p.name }))
             ]}
             onchange={(event) => {
               const nextProvider = event.currentTarget.value;
