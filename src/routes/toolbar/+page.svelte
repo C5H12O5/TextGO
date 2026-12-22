@@ -108,6 +108,9 @@
   // number of annotations drawn on the pin, for the undo button
   let annotationCount = $state(0);
 
+  // part of the recognized text selected on the pin, which actions use instead of all of it
+  let pinSelection = '';
+
   // toolbar auto-hide state
   let autoHideReady = $state(false);
   let nativeMenuOpen = $state(false);
@@ -360,6 +363,7 @@
     capture = null;
     tool = null;
     annotationCount = 0;
+    pinSelection = '';
 
     if (!data || !data.rules || !Array.isArray(data.rules)) {
       return false;
@@ -948,15 +952,20 @@
    */
   async function executeAction(action: Action) {
     const requestId = selectionRequestId;
-    const selectedText = selection;
     // the pinned screenshot this action was chosen for
     const pinnedCapture = docked ? (capture?.captureId ?? null) : null;
+    const partial = pinnedCapture !== null && pinSelection.trim() !== '';
+    const selectedText = partial ? pinSelection : selection;
+    const rule: Rule = { ...action.rule };
     // recognized text is not selected in any application, so a replacement would be pasted
     // wherever the focus happens to be and lost; show it in a popup instead
-    const rule: Rule =
-      pinnedCapture !== null && action.rule.outputMode === 'replace'
-        ? { ...action.rule, outputMode: 'popup' }
-        : action.rule;
+    if (pinnedCapture !== null && rule.outputMode === 'replace') {
+      rule.outputMode = 'popup';
+    }
+    // previews were rendered for all of the text, so run the action again for a part of it
+    if (partial) {
+      rule.preview = false;
+    }
     try {
       const isCurrent = createExecutionGuard();
       autoHideReady = false;
@@ -1106,6 +1115,11 @@
         annotationCount = event.payload.count;
       }
     });
+    const unlistenSelection = listen<{ captureId: number; text: string }>('pin-selection', (event) => {
+      if (capture?.captureId === event.payload.captureId) {
+        pinSelection = event.payload.text;
+      }
+    });
 
     // listen to mouse enter/exit events
     const unlistenMouseEntered = listen('toolbar-entered', () => {
@@ -1125,6 +1139,7 @@
       unlistenWindowHide.then((fn) => fn());
       unlistenCaptureOcr.then((fn) => fn());
       unlistenAnnotations.then((fn) => fn());
+      unlistenSelection.then((fn) => fn());
       unlistenMouseExited.then((fn) => fn());
       unlistenMouseEntered.then((fn) => fn());
     };

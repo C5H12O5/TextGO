@@ -89,6 +89,9 @@
   // text layer element holding one element per line
   let textLayer: HTMLDivElement | null = $state(null);
 
+  // selected text the toolbar last heard of
+  let reportedSelection = '';
+
   // shown image, drawn again with its annotations when the image is copied
   let imageElement: HTMLImageElement | null = $state(null);
 
@@ -415,6 +418,7 @@
     copied = false;
     showNotice(null);
     window.getSelection()?.removeAllRanges();
+    reportedSelection = '';
   }
 
   /**
@@ -460,6 +464,20 @@
     return joinSelectedLines(
       parts,
       lines.map((line) => line.separator)
+    );
+  }
+
+  /**
+   * Tell the toolbar which part of the recognized text is selected, for its actions to use.
+   */
+  function reportSelection() {
+    const value = selectedText();
+    if (captureId === null || value === reportedSelection) {
+      return;
+    }
+    reportedSelection = value;
+    emitTo('toolbar', 'pin-selection', { captureId, text: value }).catch((error) =>
+      console.error(`Failed to report selected text: ${error}`)
     );
   }
 
@@ -920,6 +938,7 @@
 </script>
 
 <svelte:window onkeydown={handleKeyDown} />
+<svelte:document onselectionchange={reportSelection} />
 
 <svelte:head>
   <style>
