@@ -1251,6 +1251,45 @@ fn vision_languages(supported: &[String], chosen: Option<&str>) -> (Vec<String>,
     (preferred, true)
 }
 
+/// Give code and other Latin text its ASCII punctuation back.
+///
+/// Where Apple Vision reads Chinese or Japanese, it also writes the brackets, colons and signs
+/// of code next to it full-width, which breaks the code once it is copied. A line with CJK
+/// characters keeps its punctuation, except for code before a comment written in them.
+#[cfg(any(target_os = "macos", test))]
+fn narrow_punctuation(line: &str) -> String {
+    // letters, and the stops no code has; brackets say nothing, as Vision also reads the `]` of
+    // code as `】`
+    let has_cjk = |text: &str| {
+        text.chars()
+            .any(|c| is_cjk(c) && (c.is_alphanumeric() || matches!(c, '。' | '、')))
+    };
+    let latin = if has_cjk(line) {
+        ["＃", "#", "//"]
+            .iter()
+            .filter_map(|mark| line.find(mark))
+            .min()
+            .filter(|&end| {
+                // an open parenthesis belongs to a sentence that goes on: `（PR #12 已合并）`
+                let code = &line[..end];
+                !has_cjk(code) && code.matches('（').count() == code.matches('）').count()
+            })
+            .unwrap_or(0)
+    } else {
+        line.len()
+    };
+    line.char_indices()
+        .map(|(index, c)| match c {
+            // comments, headings and tags start with an ASCII number sign in any language
+            '＃' => '#',
+            '\u{FF01}'..='\u{FF5E}' if index < latin => {
+                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+            }
+            _ => c,
+        })
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 mod vision {
     use super::{OcrLanguage, OcrLine, OcrOptions, OcrResult};
@@ -1369,7 +1408,7 @@ mod vision {
                                 ]
                             };
                             let quad = corners.map(|p| (p.x * width, (1.0 - p.y) * height));
-                            Some(OcrLine::from_quad(text, quad))
+                            Some(OcrLine::from_quad(super::narrow_punctuation(&text), quad))
                         })
                         .collect()
                 })
@@ -1744,6 +1783,51 @@ mod tests {
             vision_languages(&fast, Some("zh-Hans")),
             (vec!["en-US".into(), "fr-FR".into(), "de-DE".into()], true)
         );
+    }
+
+    #[test]
+    fn code_next_to_chinese_text_gets_its_ascii_punctuation_back() {
+        for (read, written) in [
+            (
+                "def total（items, rate=0.13）：",
+                "def total(items, rate=0.13):",
+            ),
+            (
+                "prices = ［i［\"price\"］* i［\"qty\"］ for i in items］",
+                "prices = [i[\"price\"]* i[\"qty\"] for i in items]",
+            ),
+            (
+                "＄ curl -sS https：//example.com",
+                "$ curl -sS https://example.com",
+            ),
+            ("｝）；", "});"),
+            ("if left［i】 <= right［j］：", "if left[i】 <= right[j]:"),
+            // only the code before a comment, which keeps the punctuation of its language
+            (
+                "if （count ［key］>0）｛// 已经存在（旧值）",
+                "if (count [key]>0){// 已经存在（旧值）",
+            ),
+            ("total = sum（items） ＃求和", "total = sum(items) #求和"),
+            ("＃ 计算总价（含税）", "# 计算总价（含税）"),
+        ] {
+            assert_eq!(narrow_punctuation(read), written);
+        }
+    }
+
+    #[test]
+    fn chinese_and_japanese_text_keep_their_punctuation() {
+        for text in [
+            "下面的函数会计算订单总价（含税），调用前请先登录：",
+            "合計：３点（税込）",
+            "12.5%（USD）。",
+            "ＴＥＬ：０３（１２３４）５６７８",
+            "官网（https://example.com）",
+            "（https://example.com 官网）",
+            "（PR #12 已合并）",
+            "（C# 语言）",
+        ] {
+            assert_eq!(narrow_punctuation(text), text);
+        }
     }
 
     #[test]
