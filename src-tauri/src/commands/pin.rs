@@ -288,11 +288,13 @@ pub fn get_pin_position(app: AppHandle) -> Result<PinPosition, AppError> {
         let _ = &app;
         1.0
     };
+    // WebView2 also scales CSS pixels by the text size from the accessibility settings
     #[cfg(not(target_os = "macos"))]
     let scale = app
         .get_webview_window(PIN_WINDOW)
         .ok_or("Pin window not found")?
-        .scale_factor()?;
+        .scale_factor()?
+        * crate::platform::get_text_scale_factor();
     Ok(PinPosition {
         x: frame.x as f64,
         y: frame.y as f64,

@@ -62,7 +62,7 @@
     }
     submitting = true;
     try {
-      await invoke('finish_capture', { ...selection });
+      await invoke('finish_capture', { ...selection, pixelRatio: window.devicePixelRatio });
     } catch (error) {
       console.error(`Failed to capture region: ${error}`);
     } finally {

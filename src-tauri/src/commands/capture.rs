@@ -78,7 +78,8 @@ pub(crate) struct ScreenImage {
     pub stride: usize,
     pub layout: PixelLayout,
     pub data: PixelData,
-    // image pixels per overlay CSS pixel
+    // image pixels per overlay CSS pixel; on Windows the monitor scale, until the overlay
+    // reports its own ratio with the selection
     pub scale: f64,
     // ICC profile of the color space the pixels are in, e.g. a Mac display's wide-gamut
     // profile; without one, viewers read the pixels as sRGB
@@ -162,14 +163,31 @@ struct CaptureSession {
     focus: Option<FocusTarget>,
     // what the screen showed before the overlay appeared
     screen: ScreenImage,
-    // overlay size in CSS pixels
-    overlay_size: (f64, f64),
 }
 
 impl CaptureSession {
-    /// Keep a selection in overlay CSS pixels inside the overlay.
+    /// Convert selections with the pixel ratio the overlay reported.
+    ///
+    /// WebView2 multiplies the monitor scale by the text size from the accessibility settings,
+    /// and a page moved to another monitor may still be laid out at the scale of the last one,
+    /// so on Windows only the page knows how many pixels its CSS pixels cover.
+    fn set_pixel_ratio(&mut self, pixel_ratio: f64) {
+        if !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
+            return;
+        }
+        if (pixel_ratio - self.scale_factor).abs() > 0.01 {
+            debug!(
+                "Capture overlay has {pixel_ratio} pixels per CSS pixel on a monitor scaled {}",
+                self.scale_factor
+            );
+        }
+        self.screen.scale = pixel_ratio;
+    }
+
+    /// Keep a selection in overlay CSS pixels inside the overlay, which covers the whole screen.
     fn clamp(&self, (x, y, width, height): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-        let (max_width, max_height) = self.overlay_size;
+        let max_width = self.screen.width as f64 / self.screen.scale;
+        let max_height = self.screen.height as f64 / self.screen.scale;
         let left = x.clamp(0.0, max_width);
         let top = y.clamp(0.0, max_height);
         let right = (x + width).clamp(left, max_width);
@@ -178,12 +196,19 @@ impl CaptureSession {
     }
 
     /// Convert a selection in overlay CSS pixels to the window placement region.
-    fn region(&self, x: f64, y: f64, width: f64, height: f64) -> CaptureRegion {
-        to_capture_region(
-            self.monitor_position,
-            self.scale_factor,
-            (x, y, width, height),
-        )
+    fn region(&self, selection: (f64, f64, f64, f64)) -> CaptureRegion {
+        let (x, y) = (
+            self.monitor_position.x as f64,
+            self.monitor_position.y as f64,
+        );
+        // macOS places windows in global logical points, which are CSS pixels, and Windows in
+        // physical virtual-screen pixels, which the screen image is made of
+        let (origin, scale) = if cfg!(target_os = "macos") {
+            ((x / self.scale_factor, y / self.scale_factor), 1.0)
+        } else {
+            ((x, y), self.screen.scale)
+        };
+        to_capture_region(origin, scale, selection)
     }
 }
 
@@ -200,30 +225,20 @@ static CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
 type PinReady = (u64, tokio::sync::oneshot::Sender<()>);
 static PIN_READY: Mutex<Option<PinReady>> = Mutex::new(None);
 
-/// Convert overlay coordinates to the coordinate space used for window placement.
+/// Convert overlay coordinates to the coordinate space used for window placement, given where
+/// the monitor starts in that space and how many of its units one CSS pixel covers.
 fn to_capture_region(
-    monitor_position: PhysicalPosition<i32>,
-    scale_factor: f64,
+    (origin_x, origin_y): (f64, f64),
+    scale: f64,
     (x, y, width, height): (f64, f64, f64, f64),
 ) -> CaptureRegion {
-    // macOS places windows in global logical points, Windows in physical virtual-screen pixels
-    let (origin_x, origin_y, scale) = if cfg!(target_os = "macos") {
-        (
-            monitor_position.x as f64 / scale_factor,
-            monitor_position.y as f64 / scale_factor,
-            1.0,
-        )
-    } else {
-        (
-            monitor_position.x as f64,
-            monitor_position.y as f64,
-            scale_factor,
-        )
-    };
-    let left = (origin_x + x.max(0.0) * scale).round();
-    let top = (origin_y + y.max(0.0) * scale).round();
-    let right = (origin_x + (x + width).max(0.0) * scale).round();
-    let bottom = (origin_y + (y + height).max(0.0) * scale).round();
+    // round within the monitor, as the crop does, so the pin has exactly the size of its image;
+    // halves would round the other way on a monitor at negative coordinates
+    let place = |origin: f64, value: f64| origin.round() + (value.max(0.0) * scale).round();
+    let left = place(origin_x, x);
+    let top = place(origin_y, y);
+    let right = place(origin_x, x + width);
+    let bottom = place(origin_y, y + height);
     CaptureRegion {
         x: left as i32,
         y: top as i32,
@@ -419,10 +434,6 @@ pub fn start_capture(
             scale_factor,
             focus,
             screen,
-            overlay_size: (
-                monitor_size.width as f64 / scale_factor,
-                monitor_size.height as f64 / scale_factor,
-            ),
         });
         // window calls only queue work for the main thread, so holding the lock is safe
         let shown = show_capture_window(&app, monitor_position, monitor_size, scale_factor);
@@ -604,6 +615,8 @@ pub fn cancel_capture(app: AppHandle) {
 }
 
 /// Pin the selected region (in overlay CSS pixels) and hand it to the main window for OCR.
+///
+/// `pixel_ratio` is the overlay's own `devicePixelRatio`.
 #[tauri::command]
 pub async fn finish_capture(
     app: AppHandle,
@@ -611,13 +624,18 @@ pub async fn finish_capture(
     y: f64,
     width: f64,
     height: f64,
+    pixel_ratio: f64,
 ) -> Result<(), AppError> {
     let session = CAPTURE_SESSION.lock()?.take();
-    let Some(session) = session else {
+    let Some(mut session) = session else {
         // the selection was already cancelled; make sure the overlay is gone too
         abort_capture(&app);
         return Err("No screen capture in progress".into());
     };
+    // CSS pixels are always points on macOS, whose scale the grabbed display already gave
+    if cfg!(target_os = "windows") {
+        session.set_pixel_ratio(pixel_ratio);
+    }
     let selection = session.clamp((x, y, width, height));
     if selection.2 < MIN_CAPTURE_SIZE || selection.3 < MIN_CAPTURE_SIZE {
         abort_capture(&app);
@@ -641,8 +659,7 @@ async fn pin_selection(
     selection: (f64, f64, f64, f64),
 ) -> Result<(), AppError> {
     let released = Instant::now();
-    let (x, y, width, height) = selection;
-    let region = session.region(x, y, width, height);
+    let region = session.region(selection);
     let CaptureSession {
         shortcut,
         app_id,
@@ -1254,7 +1271,6 @@ mod windows {
             stride: size.width as usize * 4,
             layout: PixelLayout::BGRA,
             data: Box::new(pixels),
-            // overlay CSS pixels are physical pixels divided by the monitor scale
             scale: scale_factor,
             // GDI returns the desktop as sRGB, which is how untagged images are shown
             icc_profile: None,
@@ -1312,37 +1328,33 @@ mod tests {
     }
 
     #[test]
-    fn capture_region_maps_overlay_pixels_to_platform_coordinates() {
-        let position = PhysicalPosition::new(-2880, 400);
-        let region = to_capture_region(position, 2.0, (10.4, 20.0, 100.0, 50.6));
-        if cfg!(target_os = "macos") {
-            // logical points relative to the global display origin
-            assert_eq!(
-                region,
-                CaptureRegion {
-                    x: -1430,
-                    y: 220,
-                    width: 100,
-                    height: 51,
-                }
-            );
-        } else {
-            // physical pixels relative to the virtual screen origin
-            assert_eq!(
-                region,
-                CaptureRegion {
-                    x: -2859,
-                    y: 440,
-                    width: 200,
-                    height: 101,
-                }
-            );
-        }
+    fn capture_region_maps_overlay_pixels_to_placement_coordinates() {
+        let selection = (10.4, 20.0, 100.0, 50.6);
+        // logical points relative to the global display origin, as on macOS
+        assert_eq!(
+            to_capture_region((-1440.0, 200.0), 1.0, selection),
+            CaptureRegion {
+                x: -1430,
+                y: 220,
+                width: 100,
+                height: 51,
+            }
+        );
+        // physical pixels relative to the virtual screen origin, as on Windows
+        assert_eq!(
+            to_capture_region((-2880.0, 400.0), 2.0, selection),
+            CaptureRegion {
+                x: -2859,
+                y: 440,
+                width: 200,
+                height: 101,
+            }
+        );
     }
 
     #[test]
     fn capture_region_clamps_to_the_overlay_and_keeps_a_minimum_size() {
-        let region = to_capture_region(PhysicalPosition::new(0, 0), 1.0, (-5.0, -5.0, 5.0, 5.0));
+        let region = to_capture_region((0.0, 0.0), 1.0, (-5.0, -5.0, 5.0, 5.0));
         assert_eq!(region.x, 0);
         assert_eq!(region.y, 0);
         assert_eq!(region.width, 1);
@@ -1389,6 +1401,55 @@ mod tests {
         let (width, height, rgba) = test_screen(1.0).crop_rgba((10.0, 10.0, 5.0, 5.0));
         assert_eq!((width, height), (1, 1));
         assert_eq!(rgba, [103, 1, 3, 255]);
+    }
+
+    fn test_session(scale_factor: f64) -> CaptureSession {
+        CaptureSession {
+            shortcut: String::new(),
+            app_id: String::new(),
+            grabbed: Duration::ZERO,
+            overlay: Duration::ZERO,
+            monitor_position: PhysicalPosition::new(0, 0),
+            scale_factor,
+            focus: None,
+            screen: test_screen(scale_factor),
+        }
+    }
+
+    #[test]
+    fn selections_follow_the_pixel_ratio_of_the_overlay_page() {
+        // a monitor scaled 125% with the text size at 160% shows two pixels per CSS pixel,
+        // so the 4x2 screen is an overlay of 2x1 CSS pixels
+        let mut session = test_session(1.25);
+        session.set_pixel_ratio(2.0);
+        let selection = session.clamp((1.0, 0.5, 50.0, 50.0));
+        assert_eq!(selection, (1.0, 0.5, 1.0, 0.5));
+        let (width, height, rgba) = session.screen.crop_rgba(selection);
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgba, [102, 1, 2, 255, 103, 1, 3, 255]);
+
+        // the monitor scale stands when the page reports nothing usable
+        for ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut session = test_session(1.25);
+            session.set_pixel_ratio(ratio);
+            assert_eq!(session.screen.scale, 1.25);
+        }
+    }
+
+    #[test]
+    fn the_pin_has_exactly_the_size_of_its_image() {
+        // at 150%, halves are common, also on a monitor left of and above the primary one
+        let screen = test_screen(1.5);
+        for x in [0.0, 1.0] {
+            for width in [1.0, 5.0 / 3.0] {
+                let selection = (x, 0.0, width, 1.0);
+                let (crop_width, crop_height, _) = screen.crop_rgba(selection);
+                let region = to_capture_region((-1920.0, -1080.0), 1.5, selection);
+                assert_eq!((region.width, region.height), (crop_width, crop_height));
+                assert_eq!(region.x, -1920 + (x * 1.5_f64).round() as i32);
+                assert_eq!(region.y, -1080);
+            }
+        }
     }
 
     #[test]
