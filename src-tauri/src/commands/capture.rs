@@ -1,5 +1,8 @@
-use super::ocr::{saved_ocr_options, start_recognition, OcrInput, OcrOptions, Recognition};
+use super::ocr::{
+    saved_ocr_options, start_recognition, warm_up_ocr, OcrInput, OcrOptions, Recognition,
+};
 use super::pin::{dismiss_pin, is_current_pin, is_pin_open, pin_source_app_id, show_pin};
+use super::shortcut::has_ocr_shortcut;
 use super::tray::localized_message;
 use super::window::monitor_at;
 use crate::error::AppError;
@@ -10,7 +13,7 @@ use enigo::Mouse;
 use image::RgbaImage;
 use log::{debug, error};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -44,6 +47,13 @@ static CAPTURE_PINNING: AtomicBool = AtomicBool::new(false);
 
 // A capture error and the screen recording alert share one native dialog at a time.
 static OCR_DIALOG: Semaphore = Semaphore::const_new(1);
+
+// startup has settled and the models for the saved OCR settings were loaded if a shortcut uses
+// them; until then, changed settings need no loading of their own
+static STARTUP_WARM_UP_DONE: AtomicBool = AtomicBool::new(false);
+
+// held while loading models for changed OCR settings, which are loaded one after another
+static OCR_PRELOAD: Mutex<()> = Mutex::new(());
 
 /// A screen region in the coordinate space used for window placement:
 /// logical points on macOS and physical pixels on Windows.
@@ -479,9 +489,34 @@ fn recognizes_immediately(
 }
 
 /// Load the selected OCR engine's models in the background, e.g. while the user selects a region.
-pub fn warm_up_ocr_engine(app: &AppHandle) {
+fn warm_up_ocr_engine(app: &AppHandle) {
     let options = saved_ocr_options(app);
-    tauri::async_runtime::spawn_blocking(move || super::ocr::warm_up_ocr(&options));
+    tauri::async_runtime::spawn_blocking(move || warm_up_ocr(&options));
+}
+
+/// Load the selected OCR engine's models once startup has settled, if a shortcut uses them.
+pub fn warm_up_ocr_after_startup(app: &AppHandle) {
+    STARTUP_WARM_UP_DONE.store(true, Ordering::Relaxed);
+    if has_ocr_shortcut(app) {
+        warm_up_ocr_engine(app);
+    }
+}
+
+/// Load the models for changed OCR settings, so the next capture does not wait for them.
+///
+/// Called by the main window after the settings are saved, and also when it first reads them.
+#[tauri::command]
+pub async fn preload_ocr_engine(app: AppHandle) -> Result<(), AppError> {
+    if !STARTUP_WARM_UP_DONE.load(Ordering::Relaxed) || !has_ocr_shortcut(&app) {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _preload = OCR_PRELOAD.lock().unwrap_or_else(PoisonError::into_inner);
+        // read only now: settings changed again during an earlier load are skipped
+        warm_up_ocr(&saved_ocr_options(&app));
+    })
+    .await
+    .map_err(|e| AppError::from(e.to_string()))
 }
 
 /// Explain a failed screen grab in the interface language, followed by its cause.

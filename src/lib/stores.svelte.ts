@@ -402,15 +402,25 @@ export const ollamaHost = persisted<string>('ollamaHost', '');
 // LM Studio service address
 export const lmstudioHost = persisted<string>('lmstudioHost', '');
 
+// load the models of changed screenshot OCR settings before the next capture needs them; waits for
+// the choice to settle, as Apple Vision takes seconds to load them for every language
+const preloadOcrEngine = debounce(() => {
+  if (getCurrentWindow().label === 'main') {
+    invoke('preload_ocr_engine').catch((error) => console.error(`Failed to preload OCR engine: ${error}`));
+  }
+}, 1000);
+
 // screenshot OCR engine
-export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system');
+export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system', { onchange: preloadOcrEngine });
 
 // language the system OCR engine reads as a BCP-47 tag; empty uses the user's profile languages
 // on Windows and detects the language on macOS
-export const ocrLanguage = persisted<string>('ocrLanguage', '');
+export const ocrLanguage = persisted<string>('ocrLanguage', '', { onchange: preloadOcrEngine });
 
 // Apple Vision recognition level; fast reads Latin-script languages only
-export const ocrRecognitionLevel = persisted<'accurate' | 'fast'>('ocrRecognitionLevel', 'accurate');
+export const ocrRecognitionLevel = persisted<'accurate' | 'fast'>('ocrRecognitionLevel', 'accurate', {
+  onchange: preloadOcrEngine
+});
 
 // write the lines of each recognized paragraph on one line instead of keeping every line break
 export const ocrMergeLines = persisted<boolean>('ocrMergeLines', false);

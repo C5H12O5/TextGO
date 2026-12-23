@@ -326,6 +326,7 @@ pub fn run() {
             get_pin_position,
             get_pinned_capture,
             get_ocr_languages,
+            preload_ocr_engine,
             recognize_captured_image
         ])
         .build(tauri::generate_context!())
@@ -350,9 +351,7 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let warm_up_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(OCR_WARM_UP_DELAY_SECS)).await;
-        if has_ocr_shortcut(&warm_up_handle) {
-            warm_up_ocr_engine(&warm_up_handle);
-        }
+        warm_up_ocr_after_startup(&warm_up_handle);
     });
 
     // setup system tray
