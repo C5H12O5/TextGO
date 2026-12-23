@@ -33,6 +33,8 @@
   // capture currently shown and its image
   let captureId: number | null = $state(null);
   let imageUrl = $state('');
+  // the shown image as captured, copied as it is while nothing is drawn on it
+  let imageFile: Blob | null = null;
   let naturalWidth = $state(0);
   let naturalHeight = $state(0);
 
@@ -371,7 +373,8 @@
         return;
       }
       const bytes = response instanceof ArrayBuffer ? response : new Uint8Array(response);
-      imageUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+      imageFile = new Blob([bytes], { type: 'image/png' });
+      imageUrl = URL.createObjectURL(imageFile);
     } catch (error) {
       console.error(`Failed to load captured image: ${error}`);
     }
@@ -404,6 +407,7 @@
       URL.revokeObjectURL(imageUrl);
     }
     captureId = null;
+    imageFile = null;
     imageUrl = '';
     naturalWidth = 0;
     naturalHeight = 0;
@@ -502,11 +506,17 @@
   }
 
   /**
-   * Draw the capture with its annotations at the image's own resolution.
+   * Get the capture with its annotations at the image's own resolution.
+   *
+   * Without annotations it is the captured image itself: drawing it again takes about a second
+   * for a 5K display and turns wide-gamut colors into sRGB.
    *
    * @returns PNG bytes
    */
   async function renderImage(): Promise<ArrayBuffer> {
+    if (shapes.length === 0 && imageFile) {
+      return imageFile.arrayBuffer();
+    }
     if (!imageElement || !naturalWidth || !naturalHeight || !viewWidth || !viewHeight) {
       throw new Error('The captured image is not loaded');
     }
