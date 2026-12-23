@@ -2,13 +2,16 @@
 //!
 //! Engines report lines, or fragments of lines split at wide gaps, with their boxes. Layout
 //! groups them into rows, finds columns, reads multi-column prose column by column and anything
-//! else row by row, and marks where paragraphs end, so the recognized text can
-//! keep every line or merge the lines of each paragraph.
+//! else row by row, with tabs between the cells of tables, and marks where paragraphs end, so the
+//! recognized text can keep every line or merge the lines of each paragraph.
 
 use super::{is_cjk, OcrLine, OcrResult};
 
 // gap between fragments, relative to their median height, that separates columns
 const GUTTER: f64 = 1.0;
+// the same between cells once rows are known to have several; numbers aligned to the right end
+// close to the next column
+const CELL_GAP: f64 = 0.5;
 // lines every column needs, and its median line width relative to the line height, to be read
 // as prose, column by column; columns of labels, values or cells are read row by row
 const PROSE_LINES: usize = 3;
@@ -38,6 +41,8 @@ pub enum LineEnd {
     Space,
     /// Another fragment of the row follows directly, as in CJK text split at a narrow gap.
     Join,
+    /// Another cell of the table row follows after tabs.
+    Cell,
     /// The next row continues the paragraph.
     Row,
     /// The next row starts a paragraph, a table row or another block of text.
@@ -75,6 +80,9 @@ impl OcrResult {
     }
 
     /// Set what follows each line and build the text from the lines.
+    ///
+    /// Only the text has the tabs of empty cells before the very first line, which no line
+    /// comes before.
     fn write_text(&mut self, merge: bool) {
         for index in 0..self.lines.len() {
             let (current, rest) = self.lines.split_at_mut(index + 1);
@@ -86,13 +94,19 @@ impl OcrResult {
                 _ => "",
             };
             line.separator = separator.to_string();
+            line.separator
+                .push_str(&tabs(rest.first().map_or(0, |next| next.tabs)));
         }
-        self.text = self
-            .lines
-            .iter()
-            .flat_map(|line| [line.text.as_str(), line.separator.as_str()])
-            .collect();
+        self.text = tabs(self.lines.first().map_or(0, |line| line.tabs));
+        for line in &self.lines {
+            self.text.push_str(&line.text);
+            self.text.push_str(&line.separator);
+        }
     }
+}
+
+fn tabs(count: usize) -> String {
+    "\t".repeat(count)
 }
 
 /// What joins the last line of a row to the next one in its paragraph, removing the hyphen of
@@ -196,13 +210,18 @@ impl Layout {
     }
 
     /// Add rows that line up in columns, such as a table or a form, each row as its own
-    /// paragraph.
+    /// paragraph. The cells of a table are separated by tabs, as spreadsheets expect.
     fn add_rows(&mut self, rows: &[Row]) {
+        let columns = table_columns(rows);
         for (index, row) in rows.iter().enumerate() {
             if index > 0 {
                 self.end_last(LineEnd::Paragraph);
             }
             self.add_row(row);
+            if let Some(columns) = &columns {
+                let start = self.lines.len() - row.len();
+                separate_cells(&mut self.lines[start..], &columns[index]);
+            }
         }
     }
 }
@@ -273,6 +292,68 @@ fn separate_row(row: &mut [OcrLine]) {
     }
 }
 
+/// Put tabs between the fragments of a row that lie in different columns of a table, one for
+/// each column further, and before the first one if the cells to its left are empty.
+fn separate_cells(row: &mut [OcrLine], columns: &[usize]) {
+    let mut previous = 0;
+    for (index, column) in columns.iter().copied().enumerate() {
+        row[index].tabs = column.saturating_sub(previous);
+        if index > 0 && column > previous {
+            row[index - 1].end = LineEnd::Cell;
+        }
+        previous = column;
+    }
+}
+
+/// The table column of every fragment in each row, or `None` if fewer than two rows have cells
+/// in several columns.
+///
+/// Columns are told apart by the rows that have several cells, so a title reaching over some of
+/// them does not hide the gaps below it. Neighboring columns that never appear in one row are the
+/// same column aligned differently, such as a heading on the left and its numbers on the right.
+fn table_columns(rows: &[Row]) -> Option<Vec<Vec<usize>>> {
+    let several = rows.iter().filter(|row| !gutters(*row).is_empty());
+    let gaps = gaps(several.flatten(), CELL_GAP);
+    // a title belongs to the column it starts in, whatever it reaches over
+    let mut columns: Vec<Vec<usize>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|line| {
+                    let passed = |(start, end): &&(f64, f64)| (start + end) / 2.0 <= line.x;
+                    gaps.iter().filter(passed).count()
+                })
+                .collect()
+        })
+        .collect();
+    let mut column = 0;
+    for _ in 0..gaps.len() {
+        let next = column + 1;
+        if columns
+            .iter()
+            .any(|row| row.contains(&column) && row.contains(&next))
+        {
+            column = next;
+            continue;
+        }
+        for cell in columns.iter_mut().flatten() {
+            if *cell > column {
+                *cell -= 1;
+            }
+        }
+    }
+    let has_cells = |row: &Vec<usize>| row.first() != row.last();
+    let first = columns.iter().position(has_cells)?;
+    if !columns[first + 1..].iter().any(has_cells) {
+        return None;
+    }
+    // titles above the table start their line, even centered ones
+    for row in &mut columns[..first] {
+        row.fill(0);
+    }
+    Some(columns)
+}
+
 /// Split rows into runs that share their columns.
 ///
 /// A run with columns goes on while a gap between columns crosses all of its rows. A run without
@@ -305,22 +386,27 @@ fn sections(rows: Vec<Row>) -> Vec<Vec<Row>> {
 /// Gaps between columns: ranges, from left to right, that none of the fragments crosses and that
 /// are at least `GUTTER` times their median height wide.
 fn gutters<'a>(lines: impl IntoIterator<Item = &'a OcrLine>) -> Vec<(f64, f64)> {
+    gaps(lines, GUTTER)
+}
+
+/// Gaps like [`gutters`] that are at least `width` times the median height of the fragments wide.
+fn gaps<'a>(lines: impl IntoIterator<Item = &'a OcrLine>, width: f64) -> Vec<(f64, f64)> {
     let lines: Vec<&OcrLine> = lines.into_iter().collect();
-    let min = GUTTER * median(lines.iter().map(|line| line.height));
+    let min = width * median(lines.iter().map(|line| line.height));
     let mut spans: Vec<(f64, f64)> = lines
         .iter()
         .map(|line| (line.x, line.x + line.width))
         .collect();
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut gutters = Vec::new();
+    let mut gaps = Vec::new();
     let mut reach: Option<f64> = None;
     for (start, end) in spans {
         if let Some(reach) = reach.filter(|reach| start - reach >= min) {
-            gutters.push((reach, start));
+            gaps.push((reach, start));
         }
         reach = Some(reach.map_or(end, |reach| reach.max(end)));
     }
-    gutters
+    gaps
 }
 
 /// Column of a fragment: the number of gaps between columns to its left.
@@ -632,7 +718,7 @@ mod tests {
         ]);
         assert_eq!(
             result.text,
-            "名称 大小 修改日期\nreport.pdf 2.4 MB 2026-11-30\nnotes.txt 12 KB"
+            "名称\t大小\t修改日期\nreport.pdf\t2.4 MB\t2026-11-30\nnotes.txt\t12 KB"
         );
         // table rows keep their line breaks when paragraphs are merged
         let mut merged = result.clone();
@@ -659,7 +745,7 @@ mod tests {
         let result = OcrResult::arrange(lines);
         assert_eq!(
             result.text,
-            "Name Jane Doe\nEmail jane@example.com\nLanguage English"
+            "Name\tJane Doe\nEmail\tjane@example.com\nLanguage\tEnglish"
         );
     }
 
@@ -915,8 +1001,79 @@ mod tests {
         ]);
         assert_eq!(
             result.text,
-            "名称 大小 修改日期\nreport.pdf 2.4 MB 2026-11-30\nnotes.txt 12 KB 2026-12-02"
+            "名称\t大小\t修改日期\nreport.pdf\t2.4 MB\t2026-11-30\nnotes.txt\t12 KB\t2026-12-02"
         );
+    }
+
+    /// Rows of cells 30 below each other, each given by its text and left edge, 20 tall and with
+    /// characters half as wide.
+    fn cells(rows: &[&[(&str, f64)]]) -> Vec<OcrLine> {
+        rows.iter()
+            .enumerate()
+            .flat_map(|(index, row)| {
+                row.iter().map(move |(text, x)| {
+                    let width = text.chars().count() as f64 * 10.0;
+                    fragment(text, *x, index as f64 * 30.0, width, 20.0)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_cells_keep_the_others_in_their_columns() {
+        let result = OcrResult::arrange(cells(&[
+            &[("Mon", 200.0), ("Tue", 400.0), ("Wed", 600.0)],
+            &[("Morning", 0.0), ("Math", 200.0), ("Art", 600.0)],
+            &[("Noon", 0.0), ("PE", 400.0)],
+            &[("Music", 600.0)],
+            &[("Night", 0.0), ("Chess", 200.0), ("Yoga", 400.0)],
+        ]));
+        assert_eq!(
+            result.text,
+            "\tMon\tTue\tWed\nMorning\tMath\t\tArt\nNoon\t\tPE\n\t\t\tMusic\nNight\tChess\tYoga"
+        );
+        // the lines carry every tab but those before the first of them
+        let joined: String = result
+            .lines
+            .iter()
+            .flat_map(|line| [line.text.as_str(), line.separator.as_str()])
+            .collect();
+        assert_eq!(joined, result.text[1..]);
+    }
+
+    #[test]
+    fn titles_and_differently_aligned_headings_do_not_shift_columns() {
+        // the centered title reaches over the first two gaps between columns, and the numbers are
+        // aligned to the right of a column whose heading is on its left, close to the next column
+        let result = OcrResult::arrange(cells(&[
+            &[("Sales in the third quarter", 100.0)],
+            &[("Region", 0.0), ("Units", 200.0), ("Price", 365.0)],
+            &[("North", 0.0), ("12", 330.0), ("8", 365.0)],
+            &[("South", 0.0), ("7", 340.0), ("95", 365.0)],
+        ]));
+        assert_eq!(
+            result.text,
+            "Sales in the third quarter\nRegion\tUnits\tPrice\nNorth\t12\t8\nSouth\t7\t95"
+        );
+    }
+
+    #[test]
+    fn only_rows_sharing_their_columns_make_a_table() {
+        // a single row with a wide gap, such as a menu or a status bar
+        let menu = OcrResult::arrange(cells(&[
+            &[("File", 0.0), ("Edit", 100.0), ("View", 200.0)],
+            &[("Untitled", 0.0)],
+        ]));
+        assert_eq!(menu.text, "File Edit View\nUntitled");
+
+        // messages on either side of a chat never share a row
+        let chat = OcrResult::arrange(cells(&[
+            &[("Are you there?", 0.0)],
+            &[("Yes", 500.0)],
+            &[("Great", 0.0)],
+            &[("What is it?", 420.0)],
+        ]));
+        assert_eq!(chat.text, "Are you there?\nYes\nGreat\nWhat is it?");
     }
 
     #[test]

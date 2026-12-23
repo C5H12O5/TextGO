@@ -299,7 +299,7 @@
       if (line.text.trim() && line.width > 0 && line.height > 0) {
         shown.push(line);
       } else if (shown.length > 0 && line.separator.includes('\n')) {
-        shown[shown.length - 1] = { ...shown[shown.length - 1], separator: '\n' };
+        shown[shown.length - 1] = { ...shown[shown.length - 1], separator: line.separator };
       }
     }
     return shown;
@@ -321,7 +321,7 @@
         }
         // a line skipped between two parts may still have ended a row
         const between = separators.slice(index, next.index);
-        return text + (between.some((separator) => separator.includes('\n')) ? '\n' : (between[0] ?? '\n'));
+        return text + (between.filter((separator) => separator.includes('\n')).pop() ?? between[0] ?? '\n');
       })
       .join('');
   }

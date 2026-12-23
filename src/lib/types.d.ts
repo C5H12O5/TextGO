@@ -240,7 +240,10 @@ export type OcrLine = {
   width: number;
   height: number;
   angle: number;
-  /** What follows the line in the recognized text: a space or nothing within a row, a line break after it. */
+  /**
+   * What follows the line in the recognized text: a space or nothing within a row, tabs between table
+   * cells, and a line break after a row, with tabs for empty cells at the start of the next one.
+   */
   separator: string;
 };
 

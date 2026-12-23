@@ -93,12 +93,17 @@ pub struct OcrLine {
     pub height: f64,
     pub angle: f64,
     /// What follows the line in the recognized text: a space or nothing between fragments of
-    /// a row, a line break at the end of one, and nothing after the last line
+    /// a row, tabs between table cells, a line break at the end of a row, with tabs for empty
+    /// cells at the start of the next one, and nothing after the last line
     pub separator: String,
     /// How the line ends in the layout, which decides its separator in each way of writing
     /// the text
     #[serde(skip)]
     end: LineEnd,
+    /// Tabs written before the line: table columns it lies to the right of the cell before it,
+    /// or of the first column at the start of a row
+    #[serde(skip)]
+    tabs: usize,
 }
 
 impl OcrLine {
@@ -114,6 +119,7 @@ impl OcrLine {
             angle: 0.0,
             separator: String::new(),
             end: LineEnd::default(),
+            tabs: 0,
         }
     }
 
@@ -135,6 +141,7 @@ impl OcrLine {
             angle: if angle.abs() < 1.0 { 0.0 } else { angle },
             separator: String::new(),
             end: LineEnd::default(),
+            tabs: 0,
         }
     }
 }
