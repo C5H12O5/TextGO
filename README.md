@@ -28,6 +28,7 @@ _TextGO is a cross-platform text processing tool that recognizes text types and 
 
 - **Multiple Triggers**: Trigger via hotkeys, double-click, drag-select, and more, with independent rules for each.
 - **Flexible Modes**: Choose instant execution or interactive toolbar mode based on your workflow.
+- **Screenshot OCR**: Capture a screen area, recognize its text locally, and process it like selected text.
 - **Customizable Appearance**: Use custom toolbar icons and customize light and dark themes separately.
 - **Ready to Use**: A rich set of built-in text types and processing actions, ready to use with minimal configuration.
 - **Highly Extensible**: Extend with regex, ML models, scripts, or local/cloud AI for recognition and processing.
@@ -53,6 +54,24 @@ On macOS, TextGO needs the `Accessibility` permission to read selected text and 
 
 > [!TIP]
 > The system will automatically prompt for authorization when the app is used for the first time.
+
+### Screenshot OCR
+
+Use screenshot OCR for text that cannot be selected, such as text in images, videos, and scanned documents. Recognition runs locally with the system OCR engine or the built-in PaddleOCR.
+
+1. Click the TextGO icon in the macOS menu bar or Windows system tray, then select "Manage Shortcuts"
+2. Click "Register Shortcut", choose "Screenshot OCR", and record a keyboard shortcut
+3. Press the shortcut and drag to select a screen area
+
+Click the mode badge next to the shortcut to switch between two modes:
+
+- **Pin Mode** (default): Pins the capture on screen, where you can select its text, annotate it, or choose an action from the toolbar.
+- **Quick Mode**: Runs the first matching action right away, or copies the text when none matches.
+
+> [!IMPORTANT]
+> On macOS, screenshot OCR also needs the `Screen Recording` permission. Enable TextGO in "System Settings" > "Privacy & Security" > "Screen & System Audio Recording" ("Screen Recording" on macOS 14 and earlier), then restart the app.
+
+For more details, see the [Screenshot OCR guide](https://textgo.xylitol.top/guide/screenshot-ocr).
 
 ### Extensions
 
