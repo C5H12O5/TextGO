@@ -94,6 +94,9 @@ pub(crate) struct ScreenImage {
     // ICC profile of the color space the pixels are in, e.g. a Mac display's wide-gamut
     // profile; without one, viewers read the pixels as sRGB
     pub icc_profile: Option<Vec<u8>>,
+    // the display as macOS returned it, taken by the overlay to keep the screen still
+    #[cfg(target_os = "macos")]
+    pub display_image: Option<macos::DisplayImage>,
 }
 
 impl ScreenImage {
@@ -425,7 +428,8 @@ pub fn start_capture(
         if CAPTURE_GENERATION.load(Ordering::Relaxed) != generation {
             return;
         }
-        let screen = match screen {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut screen = match screen {
             Ok(screen) => screen,
             Err(error) => {
                 drop(current);
@@ -434,6 +438,9 @@ pub fn start_capture(
                 return;
             }
         };
+
+        #[cfg(target_os = "macos")]
+        let display_image = screen.display_image.take();
 
         *current = Some(CaptureSession {
             shortcut,
@@ -446,7 +453,14 @@ pub fn start_capture(
             screen,
         });
         // window calls only queue work for the main thread, so holding the lock is safe
-        let shown = show_capture_window(&app, monitor_position, monitor_size, scale_factor);
+        let shown = show_capture_window(
+            &app,
+            monitor_position,
+            monitor_size,
+            scale_factor,
+            #[cfg(target_os = "macos")]
+            display_image,
+        );
         if let Some(session) = current.as_mut() {
             session.overlay = pressed.elapsed();
         }
@@ -548,11 +562,15 @@ fn grab_monitor(
 }
 
 /// Cover the given monitor with the capture overlay and give it keyboard focus.
+///
+/// On macOS the overlay shows the grabbed display behind its page, so what the user selects is
+/// what was captured, even when a video goes on playing or a menu closes meanwhile.
 fn show_capture_window(
     app: &AppHandle,
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
     scale_factor: f64,
+    #[cfg(target_os = "macos")] display_image: Option<macos::DisplayImage>,
 ) -> Result<(), AppError> {
     let window = app
         .get_webview_window(CAPTURE_WINDOW)
@@ -578,8 +596,13 @@ fn show_capture_window(
         // AppKit panels must be shown from the main thread
         let app_handle = app.clone();
         app.run_on_main_thread(move || match app_handle.get_webview_panel(CAPTURE_WINDOW) {
-            // become key to receive Escape without activating TextGO
-            Ok(panel) => panel.show_and_make_key(),
+            Ok(panel) => {
+                if let Some(image) = &display_image {
+                    macos::show_backdrop(&panel.content_view(), image);
+                }
+                // become key to receive Escape without activating TextGO
+                panel.show_and_make_key();
+            }
             Err(_) => error!("Capture panel not found"),
         })?;
     }
@@ -609,6 +632,8 @@ fn hide_capture_window(app: &AppHandle) {
             if let Ok(panel) = app_handle.get_webview_panel(CAPTURE_WINDOW) {
                 panel.hide();
             }
+            // release the grabbed display
+            macos::clear_backdrop();
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -868,6 +893,13 @@ mod macos {
     use crate::error::AppError;
     use core_foundation::string::CFStringRef;
     use core_graphics::color_space::kCGColorSpaceSRGB;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{msg_send, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSAutoresizingMaskOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    };
+    use std::cell::RefCell;
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -963,6 +995,70 @@ mod macos {
             // RGBA stored little-endian
             (false, true) => PixelLayout { r: 3, g: 2, b: 1 },
             (false, false) => PixelLayout { r: 0, g: 1, b: 2 },
+        }
+    }
+
+    /// A grabbed display, kept as the image that CoreGraphics returned.
+    pub struct DisplayImage(CGImageRef);
+
+    // CGImage is immutable and may be used from any thread
+    unsafe impl Send for DisplayImage {}
+
+    impl Drop for DisplayImage {
+        fn drop(&mut self) {
+            unsafe { CGImageRelease(self.0) };
+        }
+    }
+
+    thread_local! {
+        // view behind the overlay's page that shows the grabbed display; views belong to the
+        // main thread, so no other thread ever has one here
+        static BACKDROP: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
+    }
+
+    /// Show a grabbed display behind the transparent page of the overlay, given the overlay's
+    /// content view. Must be called on the main thread.
+    ///
+    /// The window server gets the image directly. Handing a 5K display to the page instead
+    /// takes it a quarter of a second or more to paint.
+    pub fn show_backdrop(content: &NSView, image: &DisplayImage) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        BACKDROP.with_borrow_mut(|backdrop| {
+            let view = backdrop.get_or_insert_with(|| {
+                let view = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+                view.setAutoresizingMask(
+                    NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable,
+                );
+                view.setWantsLayer(true);
+                // the layer only ever shows the image set below
+                view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
+                content.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
+                view
+            });
+            set_layer_contents(view, image.0);
+        });
+    }
+
+    /// Remove the grabbed display from the overlay. Must be called on the main thread.
+    pub fn clear_backdrop() {
+        BACKDROP.with_borrow(|backdrop| {
+            if let Some(view) = backdrop {
+                set_layer_contents(view, std::ptr::null_mut());
+            }
+        });
+    }
+
+    /// Set the image a layer-backed view shows, or none for a null image.
+    fn set_layer_contents(view: &NSView, image: CGImageRef) {
+        // SAFETY: `contents` takes a CGImage, which the layer retains, or nil
+        unsafe {
+            let layer: Option<Retained<AnyObject>> = msg_send![view, layer];
+            if let Some(layer) = layer {
+                let _: () = msg_send![&*layer, setContents: image.cast::<AnyObject>()];
+            }
         }
     }
 
@@ -1091,6 +1187,7 @@ mod macos {
             if image.is_null() {
                 return Err("Failed to capture the screen".into());
             }
+            let display_image = DisplayImage(image);
             let width = CGImageGetWidth(image);
             let height = CGImageGetHeight(image);
             let stride = CGImageGetBytesPerRow(image);
@@ -1110,7 +1207,6 @@ mod macos {
                     (Box::new(pixels), width * 4, PixelLayout::BGRA, profile)
                 }),
             };
-            CGImageRelease(image);
             let (data, stride, layout, icc_profile) =
                 grabbed.ok_or("Unsupported screen pixel format")?;
             if width == 0 || height == 0 {
@@ -1130,6 +1226,7 @@ mod macos {
                     1.0
                 },
                 icc_profile,
+                display_image: Some(display_image),
             })
         }
     }
@@ -1415,6 +1512,8 @@ mod tests {
             data: Box::new(data),
             scale,
             icc_profile: None,
+            #[cfg(target_os = "macos")]
+            display_image: None,
         }
     }
 
