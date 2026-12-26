@@ -104,6 +104,10 @@
   }
 
   function handlePointerMove(event: PointerEvent) {
+    // the released selection stays as it was while it is being pinned
+    if (submitting) {
+      return;
+    }
     current = clampedPoint(event);
   }
 
@@ -149,7 +153,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed inset-0 cursor-crosshair select-none"
+  class={['fixed inset-0 select-none', submitting ? 'cursor-default' : 'cursor-crosshair']}
   onpointerdown={handlePointerDown}
   onpointermove={handlePointerMove}
   onpointerup={handlePointerUp}

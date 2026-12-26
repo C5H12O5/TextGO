@@ -117,6 +117,15 @@ tauri_panel! {
     panel_event!(ToolbarPanelEventHandler {})
 }
 
+/// Take a panel off the screen at once when it is hidden.
+///
+/// AppKit fades panels out by default, which would keep the selection overlay over a finished pin
+/// for about 0.15 seconds.
+#[cfg(target_os = "macos")]
+fn hide_without_fading(panel: &objc2_app_kit::NSWindow) {
+    panel.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
+}
+
 // define screenshot OCR selection panel for macOS
 // (a separate module because each tauri_panel! invocation imports the same helpers)
 #[cfg(target_os = "macos")]
@@ -168,6 +177,7 @@ mod capture_panel {
                 .into(),
         );
         panel.set_event_handler(Some(handler.as_ref()));
+        crate::hide_without_fading(panel.as_panel());
     }
 }
 
@@ -201,6 +211,7 @@ mod pin_panel {
         panel.set_level(PanelLevel::Floating.value());
         panel.set_style_mask(StyleMask::empty().nonactivating_panel().into());
         panel.set_collection_behavior(CollectionBehavior::new().full_screen_auxiliary().into());
+        crate::hide_without_fading(panel.as_panel());
     }
 }
 
@@ -420,6 +431,8 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
                     // attach the event handler
                     panel.set_event_handler(Some(handler.as_ref()));
+
+                    hide_without_fading(panel.as_panel());
                 }
             }
 
