@@ -962,7 +962,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="group fixed inset-0 overflow-hidden outline-1 -outline-offset-1 outline-capture/70 select-none"
+  class="group fixed inset-0 overflow-hidden select-none"
   class:cursor-move={!tool}
   class:cursor-crosshair={!!tool}
   bind:clientWidth={viewWidth}
@@ -1079,6 +1079,10 @@
       {/each}
     </div>
   {/if}
+
+  <!-- the capture covers the very spot it was taken from, so only this border tells it from the screen;
+       an element of its own because the image would cover an outline or border of the container -->
+  <div class="pointer-events-none absolute inset-0 border-2 border-capture"></div>
 
   <!-- controls appear while hovering the capture -->
   <div

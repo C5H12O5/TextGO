@@ -181,6 +181,11 @@
       : TOOLBAR_ANIMATION_DURATION.default;
   });
 
+  // a docked toolbar lies on the content it was captured from, often in the same colors, so it is
+  // opaque with a stronger edge than usual; `border` would force the theme's fainter border color
+  const dockedPanelClass =
+    'overflow-hidden border-[1px] border-base-content/30 bg-base-200 shadow-[0_1px_3px_rgb(0_0_0/0.35)]';
+
   /**
    * Play the configured toolbar appearance animation.
    *
@@ -1152,8 +1157,15 @@
   onpointerleave={() => (pointerInside = false)}
 >
   {#if initialized && menuMode && actions.length > 0}
-    <div class="w-fit overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle} in:appear={{ y: -6 }}>
-      <div class="w-52 bg-base-200/95 py-1 backdrop-blur-sm macos:px-1 windows:px-1" bind:this={container}>
+    <div
+      class={['w-fit', capture ? dockedPanelClass : 'overflow-hidden border shadow-sm']}
+      style:border-radius={cornerRadiusStyle}
+      in:appear={{ y: -6 }}
+    >
+      <div
+        class={['w-52 py-1 macos:px-1 windows:px-1', !capture && 'bg-base-200/95 backdrop-blur-sm']}
+        bind:this={container}
+      >
         {#if capture}
           <!-- a docked toolbar never hides on its own, so the menu needs a way back to the tools -->
           <button
@@ -1191,8 +1203,8 @@
     <!-- pinned screenshot: annotation tools, then OCR and the actions matched to its text;
          the selected tool's options get their own panel below, so the tool row keeps its size -->
     <div class="flex w-max flex-col items-start gap-1.5" bind:this={container} in:appear={{ y: -10 }}>
-      <div class="overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle} bind:this={dockedRow}>
-        <div class="flex h-8 w-max" style:background-color={toolbarBackgroundStyle}>
+      <div class={dockedPanelClass} style:border-radius={cornerRadiusStyle} bind:this={dockedRow}>
+        <div class="flex h-8 w-max">
           <!-- the handle moves the pinned screenshot, and the docked toolbar with it -->
           <span
             class="flex shrink-0 cursor-grab items-center opacity-20 transition-opacity active:cursor-grabbing"
@@ -1248,8 +1260,8 @@
         </div>
       </div>
       {#if tool}
-        <div class="overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle}>
-          <div class="w-max" style:background-color={toolbarBackgroundStyle}>
+        <div class={dockedPanelClass} style:border-radius={cornerRadiusStyle}>
+          <div class="w-max">
             <AnnotationOptions
               bind:color={annotationColor.current}
               bind:width={annotationWidth.current}
