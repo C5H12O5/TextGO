@@ -1080,9 +1080,10 @@
     </div>
   {/if}
 
-  <!-- the capture covers the very spot it was taken from, so only this border tells it from the screen;
-       an element of its own because the image would cover an outline or border of the container -->
-  <div class="pointer-events-none absolute inset-0 border-2 border-capture"></div>
+  <!-- the capture covers the very spot it was taken from, so only this border tells it from the screen,
+       with a light line inside for blue content; an element of its own because the image would cover an
+       outline or border of the container -->
+  <div class="pointer-events-none absolute inset-0 border-[1px] border-capture inset-ring inset-ring-white/70"></div>
 
   <!-- controls appear while hovering the capture -->
   <div
